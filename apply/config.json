@@ -75,7 +75,7 @@
       "askEquipment": false,
       "seats": {
         "enabled": true,
-        "total": 35,
+        "total": 33,
         "show": true,
         "showWhenAtMost": 10
       }
@@ -98,7 +98,7 @@
       "askEquipment": false,
       "seats": {
         "enabled": true,
-        "total": 37,
+        "total": 35,
         "show": true,
         "showWhenAtMost": 10
       }
@@ -203,7 +203,7 @@
   "databaseSpreadsheetId": "1QjOHkZRXZOJF7e6pslNPO2S_rnnHXaUxhY_LJrH9D6M",
   "driveFolderUrl": "https://drive.google.com/drive/folders/1Yr2nO-FYygBZefYbOn9qGTNzapa8CbnX",
   "spreadsheetEdition": "第2回",
-  "savedAt": "2026-12-09T07:06:27.893Z",
+  "savedAt": "2026-12-09T14:11:31.803Z",
   "formOrder": [
     "section:basic",
     "name",
