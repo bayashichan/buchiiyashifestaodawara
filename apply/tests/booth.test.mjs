@@ -24,6 +24,8 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const html   = fs.readFileSync(`${REPO}/apply/index.html`, 'utf8');
 const script = fs.readFileSync(`${REPO}/apply/script.js`, 'utf8');
 const config = JSON.parse(fs.readFileSync(`${REPO}/apply/config.json`, 'utf8'));
+// 公開中の設定で定員や締め切りを決めていても、テストの前提は「どれも決めていない」から始める
+config.booths.forEach(b => { delete b.seats; b.soldOut = false; });
 
 let ng = 0;
 const ok = (label, cond, extra = '') => {

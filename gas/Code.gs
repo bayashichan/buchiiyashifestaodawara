@@ -18,6 +18,16 @@
  *   7. ブースごとに定員を決めて残り枠を数え、満枠ならキャンセル待ちとして受け付けます。
  *      満枠の判定は受付シートに書き込む直前に行うため、同時に申込があっても定員を超えません。
  *
+ * v2.2 の変更点
+ *   8. 新しい回の受付シートは、前回のシートを写さず「今のフォームの質問＋事務局用の列」で作ります。
+ *      使わなくなった質問や古い名前の列は、次の回に持ち越しません。
+ *   9. 事務局用の列（座席番号・入金日など）は管理画面で決めます（config.staffColumns）。
+ *      入金確認・LINEの列を勝手に足すことはなくなりました（LINEの列はLINE連携を使うときだけ）。
+ *  10. 受付中に質問名を変えても列は増えません。前の名前の見出しを新しい名前に書き換えます。
+ *      全角・半角や前後の空白の違いも同じ見出しとみなします。
+ *  11. 前回の内容の呼び出しで、自由な質問の答え（出展メニュー・Facebook・Instagram など）を
+ *      すべて復元できるよう、データベースに「自由な質問の回答」を保存します。
+ *
  * 【デプロイ】
  *   - ウェブアプリとしてデプロイ
  *     「次のユーザーとして実行」: 自分
@@ -37,8 +47,9 @@
 /**
  * バックエンドの版。?action=status で確認できます。
  * 2.1.0 … 残り枠・キャンセル待ち、見出しの自動追加、見出し名でのDB書き込み
+ * 2.2.0 … 事務局用の列の設定、受付シートの新規作成、質問名の変更への追従、自由な質問の回答の保存
  */
-const BACKEND_VERSION = '2.1.0';
+const BACKEND_VERSION = '2.2.0';
 
 /** 唯一のハードコード設定。config.json の公開URL。 */
 const CONFIG_JSON_URL = 'https://bayashichan.github.io/buchiiyashifestaodawara/apply/config.json';
@@ -68,6 +79,60 @@ const STATUS_WAITLIST = 'キャンセル待ち';
 /** ブースの残り枠をまとめて返すときの一時保存（秒） */
 const BOOTH_STATUS_CACHE_KEY = 'booth_status';
 const BOOTH_STATUS_CACHE_SEC = 30;
+
+/**
+ * 事務局用の列の初期値（管理画面で config.staffColumns を決めていないとき）。
+ * 管理画面の DEFAULT_STAFF_COLUMNS と同じにしておきます。
+ * 第2回の受付シートで事務局が実際に書き込んでいた列をオンにしています。
+ * 「入金確認」は入金日と同じ役目のため、オフで登録だけしてあります。
+ *   position: 'left'  … 申込日時の前（左端）
+ *             'right' … 合計金額の後（右端）
+ * 「ステータス」は残り枠の計算に使うため、設定にかかわらず必ず作ります。
+ */
+const STATUS_COLUMN = 'ステータス';
+const DEFAULT_STAFF_COLUMNS = [
+  { name: '座席番号',     enabled: true,  position: 'left'  },
+  { name: STATUS_COLUMN,  enabled: true,  position: 'left'  },
+  { name: '出展金額',     enabled: true,  position: 'right' },
+  { name: '懇親会費',     enabled: true,  position: 'right' },
+  { name: '入金確認',     enabled: false, position: 'right' },
+  { name: '入金日',       enabled: true,  position: 'right' },
+  { name: 'スタッフメモ', enabled: true,  position: 'right' }
+];
+
+/**
+ * 申込フォームの並び順の初期値（apply/script.js・管理画面の DEFAULT_FORM_ORDER と同じ）。
+ * 新しく作る受付シートの列も、この並び（または config.formOrder）に沿って並べます。
+ */
+const DEFAULT_FORM_ORDER = [
+  'section:basic', 'name', 'furigana', 'phone', 'address', 'email',
+  'section:exhibit', 'exhibitorName', 'category', 'booth', 'questions', 'photo', 'photoPermission',
+  'section:sns', 'sns',
+  'section:options', 'options',
+  'section:party', 'party',
+  'section:stampRally', 'stampRally',
+  'section:member', 'member',
+  'section:other', 'terms', 'notes'
+];
+
+/** 古い版の受付シートで使っていた見出し → いまの見出し（その見出しがあれば書き換えて使う） */
+const LEGACY_HEADER_ALIASES = {
+  '写真掲載可否': ['写真可否']
+};
+
+/** データベースに、自由な質問の答えをまとめて残す列 */
+const DB_ANSWERS_COLUMN = '自由な質問の回答';
+
+/**
+ * 自由な質問の「役割」。管理画面で質問ごとに選びます（未設定なら質問名から推測）。
+ * 質問名を変えても、役割が同じなら前回の答えを呼び出せます。
+ *   dbColumn      … データベースで答えを入れる決まった列
+ *   legacyHeaders … 昔の受付シートで答えが入っていた見出し
+ */
+const QUESTION_ROLES = {
+  menu:  { dbColumn: '出展メニュー名', legacyHeaders: ['出展メニュー名', '出展メニュー'] },
+  intro: { dbColumn: '自己紹介',       legacyHeaders: ['自己紹介'] }
+};
 
 // ---------------------------------------------------------------
 // データベース列定義（1行目のヘッダーとして書き込まれます）
@@ -114,7 +179,8 @@ const DB_APPLICATION_HEADERS = [
   'LINEユーザーID',
   'LINE表示名',
   '登録元',
-  '登録日時'
+  '登録日時',
+  DB_ANSWERS_COLUMN
 ];
 
 const DB_EXHIBITOR_HEADERS = [
@@ -433,38 +499,129 @@ function saveToReceptionSheet(params, calc, config) {
 }
 
 /**
- * 受付シートの見出しを確かめ、足りない見出しを右端に追加します。
- * 追加後の見出し行を返します。
+ * 受付シートの見出しを、いまのフォームと事務局用の列の設定に合わせます。
+ *
+ * - 質問名や事務局用の列の名前を変えたときは、前の名前の見出しを新しい名前に書き換えます
+ *   （列は増やしません。それまでの答えもその列に残ります）
+ * - それでも足りない見出しだけを右端に追加します
+ * - 使わなくなった列を消すことはしません（それまでの答えが入っているため）
+ *
+ * 結果として { headers: 合わせた後の見出し行, added: 追加した見出し, renamed: 書き換えた見出し } を返します。
  */
-function ensureReceptionHeaders_(sheet, config) {
+function syncReceptionHeaders_(sheet, config) {
   const lastCol = sheet.getLastColumn();
   const current = lastCol > 0 ? sheet.getRange(1, 1, 1, lastCol).getValues()[0] : [];
-  const missing = missingReceptionHeaders_(current, buildReceptionHeaders(config));
-  if (!missing.length) return current;
+  const plan    = planReceptionHeaders_(current, buildReceptionColumns_(config));
 
-  ensureColumnCount_(sheet, current.length + missing.length);
-  sheet.getRange(1, current.length + 1, 1, missing.length)
-    .setValues([missing])
-    .setBackground('#374151')
-    .setFontColor('#ffffff')
-    .setFontWeight('bold');
-  if (!current.length) sheet.setFrozenRows(1);
+  plan.renamed.forEach(function (r) {
+    sheet.getRange(1, r.index + 1).setValue(r.to);
+  });
+  if (plan.renamed.length) {
+    console.log('受付シートの見出しを書き換えました: ' +
+      plan.renamed.map(function (r) { return r.from + ' → ' + r.to; }).join(', '));
+  }
 
-  console.log('受付シートに見出しを追加しました: ' + missing.join(', '));
-  return current.concat(missing);
+  if (plan.added.length) {
+    ensureColumnCount_(sheet, plan.headers.length + plan.added.length);
+    sheet.getRange(1, plan.headers.length + 1, 1, plan.added.length)
+      .setValues([plan.added])
+      .setBackground('#374151')
+      .setFontColor('#ffffff')
+      .setFontWeight('bold');
+    if (!plan.headers.length) sheet.setFrozenRows(1);
+    console.log('受付シートに見出しを追加しました: ' + plan.added.join(', '));
+  }
+
+  return {
+    headers: plan.headers.concat(plan.added),
+    added:   plan.added,
+    renamed: plan.renamed
+  };
+}
+
+/** 受付シートの見出しを合わせて、合わせた後の見出し行を返します */
+function ensureReceptionHeaders_(sheet, config) {
+  return syncReceptionHeaders_(sheet, config).headers;
 }
 
 /**
- * いまの見出しに無いものを、追加すべき順に返します。
+ * いまの見出しと、必要な列（buildReceptionColumns_ の結果）を比べて、
+ * 書き換える見出しと追加する見出しを決めます（シートに触れない部分）。
+ *
+ * - 同じ名前の見出しがあれば、そのまま使う（全角・半角、前後の空白、大文字・小文字の違いは同じとみなす）
+ * - 無ければ「前の名前（aliases）」の見出しを探し、あれば新しい名前に書き換える。
+ *   ただし、その前の名前をいま別の列が使っている場合は書き換えない
+ * - どちらも無ければ、右端に追加する
+ * 空欄の見出し（懇親会出欠の右の人数列など）は、推測した名前で「ある」とみなします。
+ */
+function planReceptionHeaders_(currentHeaders, columns) {
+  const headers  = (currentHeaders || []).map(function (h) { return h === null || h === undefined ? '' : h; });
+  const keys     = resolveReceptionHeaders_(headers).map(headerKey_);
+  const wanted   = {};
+  (columns || []).forEach(function (c) { wanted[headerKey_(c.name)] = true; });
+
+  const renamed = [];
+  const added   = [];
+  const addedKeys = {};
+
+  (columns || []).forEach(function (c) {
+    const key = headerKey_(c.name);
+    if (!key || keys.indexOf(key) >= 0 || addedKeys[key]) return;
+
+    const at = findAliasHeader_(c.aliases, headers, keys, wanted);
+    if (at >= 0) {
+      renamed.push({ index: at, from: String(headers[at]), to: c.name });
+      headers[at] = c.name;
+      keys[at]    = key;
+      return;
+    }
+    added.push(c.name);
+    addedKeys[key] = true;
+  });
+
+  return { headers: headers, renamed: renamed, added: added };
+}
+
+/** 前の名前の見出しが何列目にあるか（見つからなければ -1） */
+function findAliasHeader_(aliases, headers, keys, wanted) {
+  const list = aliases || [];
+  for (let i = 0; i < list.length; i++) {
+    const ak = headerKey_(list[i]);
+    if (!ak || wanted[ak]) continue;                 // その名前はいま別の列が使っている
+    for (let j = 0; j < keys.length; j++) {
+      if (keys[j] === ak && String(headers[j]).trim() !== '') return j;
+    }
+  }
+  return -1;
+}
+
+/**
+ * いまの見出しに無いものを、追加すべき順に返します（前の名前の書き換えは考えません）。
  * 空欄の見出し（懇親会出欠の右の人数列など）は、推測した名前で「ある」とみなします。
  */
 function missingReceptionHeaders_(currentHeaders, requiredHeaders) {
-  const resolved = resolveReceptionHeaders_(currentHeaders || []);
-  const out = [];
+  const keys = resolveReceptionHeaders_(currentHeaders || []).map(headerKey_);
+  const out  = [];
   (requiredHeaders || []).forEach(function (h) {
-    if (h && resolved.indexOf(h) < 0 && out.indexOf(h) < 0) out.push(h);
+    const k = headerKey_(h);
+    if (k && keys.indexOf(k) < 0 && out.map(headerKey_).indexOf(k) < 0) out.push(h);
   });
   return out;
+}
+
+/**
+ * 見出しの表記をそろえます（全角英数字・全角スペース → 半角、連続する空白 → 1つ、前後の空白を除く）。
+ * 「Ｉｎｓｔａｇｒａｍ」と「Instagram」のような違いで列が増えないようにするためです。
+ */
+function normalizeHeader_(value) {
+  let s = String(value === null || value === undefined ? '' : value);
+  if (typeof s.normalize === 'function') s = s.normalize('NFKC');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+/** 見出しどうしを比べるときの鍵（表記をそろえ、英字の大文字・小文字も区別しない） */
+function headerKey_(value) {
+  return normalizeHeader_(value).toLowerCase();
 }
 
 /** 設定からブースを探す（見つからなければ null） */
@@ -541,44 +698,276 @@ function countBoothRows_(headerRow, rows) {
 }
 
 /**
- * 受付シートで使う見出しの一覧です。
- * 新しく作るシートはこの並びになり、既存のシートには足りないものだけ右端に追加されます。
+ * 受付シートで使う見出しの一覧（名前だけ）です。
+ * 新しく作るシートはこの並びになり、受付中のシートには足りないものだけ右端に追加されます。
  */
 function buildReceptionHeaders(config) {
-  const headers = ['座席番号', 'ステータス', '申込日時', '氏名', 'フリガナ', 'メールアドレス'];
+  return buildReceptionColumns_(config).map(function (c) { return c.name; });
+}
+
+/**
+ * 受付シートの列を、次の並びで組み立てます。
+ *
+ *   [事務局用の列（左）] 申込日時 [フォームの質問（フォームと同じ順）] 合計金額 [事務局用の列（右）] [LINEの列]
+ *
+ * - フォームの質問は、いまフォームに出している項目だけ（使っていない機能の列は作りません）
+ * - 事務局用の列は管理画面の設定（config.staffColumns）で決めます。ステータスは必ず作ります
+ * - LINEの列は、LINE連携（LIFF）を使っているときだけ作ります
+ *
+ * 各列は { name: 見出し, aliases: 前の名前 } の形で、前の名前は受付中に質問名を変えたときに使います。
+ */
+function buildReceptionColumns_(config) {
+  const staff = staffColumns_(config);
+  const left  = staff.filter(function (c) { return c.position === 'left'; });
+  const right = staff.filter(function (c) { return c.position !== 'left'; });
+
+  const columns = [].concat(
+    left,
+    [{ name: '申込日時', aliases: [] }],
+    formAnswerColumns_(config),
+    [{ name: '合計金額', aliases: [] }],
+    right
+  );
+  if (isLineLinked_(config)) {
+    columns.push({ name: 'LINEユーザーID', aliases: [] }, { name: 'LINE表示名', aliases: [] });
+  }
+
+  // 同じ名前が二重にならないようにする（事務局用の列とフォームの項目が同じ名前のときなど）
+  const seen = {};
+  return columns.filter(function (c) {
+    const k = headerKey_(c.name);
+    if (!k || seen[k]) return false;
+    seen[k] = true;
+    return true;
+  });
+}
+
+/**
+ * 事務局用の列（設定で「使う」にしているもの）を返します。
+ * 設定が無いときは DEFAULT_STAFF_COLUMNS を使います。
+ * ステータスは残り枠の計算に使うため、設定にかかわらず必ず入れます。
+ */
+function staffColumns_(config) {
+  const list = Array.isArray(config && config.staffColumns) ? config.staffColumns : DEFAULT_STAFF_COLUMNS;
+  const statusKey = headerKey_(STATUS_COLUMN);
+  const out = [];
+  let hasStatus = false;
+
+  list.forEach(function (c) {
+    const name = String((c && c.name) || '').trim();
+    if (!name) return;
+    const isStatus = headerKey_(name) === statusKey;
+    if (c.enabled === false && !isStatus) return;
+    if (isStatus) hasStatus = true;
+    out.push({
+      name:     name,
+      aliases:  aliasesOf_(c),
+      position: c.position === 'left' ? 'left' : 'right'
+    });
+  });
+
+  if (!hasStatus) out.unshift({ name: STATUS_COLUMN, aliases: [], position: 'left' });
+  return out;
+}
+
+/** 事務局用の列の名前の一覧（フォームの答えではない列）。キーは headerKey_ */
+function staffColumnKeys_(config) {
+  const keys = {};
+  staffColumns_(config).forEach(function (c) { keys[headerKey_(c.name)] = true; });
+  return keys;
+}
+
+/** LINE連携（LIFF）を使っているか */
+function isLineLinked_(config) {
+  return !!String((config && config.features && config.features.liffId) || '').trim();
+}
+
+/** 前の名前の一覧（設定の aliases と、古い版の受付シートで使っていた名前） */
+function aliasesOf_(item) {
+  const list = Array.isArray(item && item.aliases) ? item.aliases.slice() : [];
+  const legacy = LEGACY_HEADER_ALIASES[String((item && (item.label || item.name)) || '').trim()];
+  return list.concat(legacy || []).map(function (a) { return String(a || '').trim(); })
+    .filter(function (a) { return a; });
+}
+
+/**
+ * フォームの質問の列を、フォームと同じ順番で返します。
+ * 質問のかたまり（name / booth / party など）ごとに、受付シートの見出しを対応させます。
+ */
+function formAnswerColumns_(config) {
   const sf   = config.standardFields || {};
   const f    = config.features       || {};
   const opts = (config.pricing && config.pricing.options) || {};
+  const questions = config.customQuestions || [];
 
-  if (sf.showPhoneNumber !== false) headers.push('電話番号');
-  if (config.categories && config.categories.length) headers.push('出展カテゴリ');
-  headers.push('出展名', '出展ブース');
+  const blocks = {
+    name:            ['氏名'],
+    furigana:        ['フリガナ'],
+    phone:           sf.showPhoneNumber !== false ? ['電話番号'] : [],
+    address:         sf.showAddress !== false ? ['郵便番号', '住所'] : [],
+    email:           ['メールアドレス'],
+    exhibitorName:   ['出展名'],
+    category:        (config.categories && config.categories.length) ? ['出展カテゴリ'] : [],
+    booth:           ['出展ブース'].concat(f.bodyEquipment ? ['持ち込み物品'] : []),
+    photo:           sf.showPhotoUpload !== false ? ['プロフィール写真'] : [],
+    photoPermission: sf.showPhotoPermission !== false ? ['写真掲載可否'] : [],
+    sns:             sf.showSnsLinks !== false ? ['SNS'] : [],
+    options:         [].concat(
+                       opts.staff && opts.staff.enabled ? ['追加スタッフ'] : [],
+                       opts.chair && opts.chair.enabled ? ['追加椅子'] : [],
+                       opts.power && opts.power.enabled ? ['コンセント'] : []),
+    party:           [].concat(
+                       opts.party && opts.party.enabled ? ['懇親会出欠', '懇親会人数'] : [],
+                       f.secondaryParty ? ['二次会出欠', '二次会人数'] : []),
+    stampRally:      f.stampRally ? ['景品提供', '景品内容'] : [],
+    member:          f.memberDiscount ? ['協会会員'] : [],
+    notes:           sf.showNotes !== false ? ['備考・質問'] : []
+  };
 
-  (config.customQuestions || []).forEach(function (q) { headers.push(q.label); });
+  const byKey = {};
+  questions.forEach(function (q) { byKey['q:' + q.id] = q; });
 
-  if (f.bodyEquipment) headers.push('持ち込み物品');
-  if (sf.showSnsLinks !== false) headers.push('SNS');
-  if (sf.showPhotoPermission !== false) headers.push('写真掲載可否');
-  if (sf.showPhotoUpload !== false) headers.push('プロフィール写真');
+  const columns = [];
+  resolveFormOrder_(config.formOrder, questions.map(function (q) { return q.id; })).forEach(function (key) {
+    const q = byKey[key];
+    if (q) {
+      const label = String(q.label || '').trim();
+      if (label) columns.push({ name: label, aliases: aliasesOf_(q) });
+      return;
+    }
+    (blocks[key] || []).forEach(function (name) {
+      columns.push({ name: name, aliases: aliasesOf_({ name: name }) });
+    });
+  });
+  return columns;
+}
 
-  if (opts.staff && opts.staff.enabled) headers.push('追加スタッフ');
-  if (opts.chair && opts.chair.enabled) headers.push('追加椅子');
-  if (opts.power && opts.power.enabled) headers.push('コンセント');
-  if (opts.party && opts.party.enabled) headers.push('懇親会出欠', '懇親会人数');
-  if (f.secondaryParty) headers.push('二次会出欠', '二次会人数');
-  if (f.memberDiscount) headers.push('協会会員');
-  if (f.stampRally)     headers.push('景品提供', '景品内容');
+/**
+ * 保存された並び順（formOrder）を、いまある質問に合わせて整えます（apply/script.js と同じ決まり）。
+ * 知らない名前や消した質問は外し、並びに無いもの（あとから足した質問など）は、
+ * 初期の並びで直前にあるものの後ろに入れます。formOrder が無ければ初期の並びになります。
+ */
+function resolveFormOrder_(saved, questionIds) {
+  const defaults = [];
+  DEFAULT_FORM_ORDER.forEach(function (k) {
+    if (k === 'questions') (questionIds || []).forEach(function (id) { defaults.push('q:' + id); });
+    else defaults.push(k);
+  });
 
-  if (sf.showAddress !== false) headers.push('郵便番号', '住所');
-  if (sf.showNotes   !== false) headers.push('備考・質問');
+  const order = [];
+  (Array.isArray(saved) ? saved : []).forEach(function (k) {
+    if (defaults.indexOf(k) >= 0 && order.indexOf(k) < 0) order.push(k);
+  });
 
-  headers.push('スタッフメモ', '合計金額', '入金確認', '入金日', 'LINEユーザーID', 'LINE表示名');
-  return headers;
+  defaults.forEach(function (k, i) {
+    if (order.indexOf(k) >= 0) return;
+    let at = 0;
+    for (let j = i - 1; j >= 0; j--) {
+      const p = order.indexOf(defaults[j]);
+      if (p >= 0) { at = p + 1; break; }
+    }
+    order.splice(at, 0, k);
+  });
+  return order;
+}
+
+// ================================================================
+// 自由な質問の役割と答え（前回の内容の呼び出し・データベースの決まった列）
+// ================================================================
+
+/**
+ * 質問の役割（'menu' / 'intro' / ''）を返します。
+ * 管理画面で決めた役割（q.role）があればそれを使い、無ければ質問名から推測します。
+ */
+function questionRole_(q) {
+  if (!q) return '';
+  if (typeof q.role === 'string') return QUESTION_ROLES[q.role] ? q.role : '';
+  const names = [q.label, q.id].concat(Array.isArray(q.aliases) ? q.aliases : []).map(normalizeHeader_);
+  const has = function (word) { return names.some(function (n) { return n.indexOf(word) >= 0; }); };
+  if (has('メニュー')) return 'menu';
+  if (has('自己紹介')) return 'intro';
+  return '';
+}
+
+/** その役割の質問（無ければ null）。同じ役割が複数あれば上のものを使います */
+function questionByRole_(config, role) {
+  const qs = (config && config.customQuestions) || [];
+  for (let i = 0; i < qs.length; i++) {
+    if (questionRole_(qs[i]) === role) return qs[i];
+  }
+  return null;
+}
+
+/** その役割の質問への答え（質問が無ければ空） */
+function roleAnswer_(params, config, role) {
+  const q = questionByRole_(config, role);
+  const answers = (params && params.customAnswers) || {};
+  return q && answers[q.id] !== undefined && answers[q.id] !== null ? String(answers[q.id]) : '';
+}
+
+/**
+ * 自由な質問の答えを、データベースに残す形にします。
+ * 質問名を変えても呼び出せるよう、id・質問名・役割を一緒に残します（答えが空の質問は省きます）。
+ */
+function customAnswerList_(params, config) {
+  const answers = (params && params.customAnswers) || {};
+  return ((config && config.customQuestions) || [])
+    .map(function (q) {
+      const v = answers[q.id];
+      return { id: q.id, label: q.label, role: questionRole_(q), answer: v === undefined || v === null ? '' : String(v) };
+    })
+    .filter(function (a) { return a.answer !== ''; });
+}
+
+/**
+ * 見出しの名前で、1行から値を引く関数を作ります。
+ * 全角・半角などの違いは同じ見出しとみなします。
+ * 候補をいくつか渡すと、順に見て最初に値が入っているものを返します
+ * （質問名を変える前の列が空のまま残っていても、答えの入った列を拾うため）。
+ */
+function headerReader_(headers) {
+  const index = {};
+  resolveReceptionHeaders_(headers || []).forEach(function (h, i) {
+    const k = headerKey_(h);
+    if (k) (index[k] = index[k] || []).push(i);
+  });
+  return function (row, names) {
+    const list = [].concat(names);
+    for (let n = 0; n < list.length; n++) {
+      const idxs = index[headerKey_(list[n])] || [];
+      for (let j = 0; j < idxs.length; j++) {
+        const v = row[idxs[j]];
+        if (v !== '' && v !== null && v !== undefined) return v;
+      }
+    }
+    return '';
+  };
+}
+
+/** 受付シートで、その質問の答えが入っていそうな見出し（いまの名前 → 前の名前 → 昔の見出し） */
+function questionHeaderCandidates_(q) {
+  const role = questionRole_(q);
+  return [q.label, q.id].concat(aliasesOf_(q), role ? QUESTION_ROLES[role].legacyHeaders : []);
+}
+
+/** 受付シートの1行から、自由な質問の答えを取り出します */
+function answersFromReceptionRow_(read, row, config) {
+  return ((config && config.customQuestions) || [])
+    .map(function (q) {
+      return { id: q.id, label: q.label, role: questionRole_(q), answer: String(read(row, questionHeaderCandidates_(q)) || '') };
+    })
+    .filter(function (a) { return a.answer !== ''; });
+}
+
+/** 受付シートの1行から、役割の答えを取り出します（その役割の質問が無くても昔の見出しを探します） */
+function roleAnswerFromRow_(read, row, config, role) {
+  const q = questionByRole_(config, role);
+  return read(row, (q ? questionHeaderCandidates_(q) : []).concat(QUESTION_ROLES[role].legacyHeaders));
 }
 
 /**
  * 列名 → 値 のマップを生成します。
- * カスタム質問はラベル名がそのまま列名になります（出展メニュー名・自己紹介など）。
+ * カスタム質問はラベル名がそのまま列名になります（出展メニュー・自己紹介など）。
  */
 function buildFieldMap(params, calc, config) {
   const customAnswers = params.customAnswers || {};
@@ -642,11 +1031,18 @@ function mapRowToHeaders_(headerRow, fieldMap) {
     '景品提供': ''
   };
 
+  // 見出しの表記ゆれ（全角・半角、空白、大文字・小文字）があっても同じ列とみなす
+  const byKey = {};
+  Object.keys(fieldMap || {}).forEach(function (k) {
+    const hk = headerKey_(k);
+    if (hk && !(hk in byKey)) byKey[hk] = fieldMap[k];
+  });
+
   const row = [];
   let prevName = '';
 
   for (let i = 0; i < headerRow.length; i++) {
-    const name = String(headerRow[i] === null || headerRow[i] === undefined ? '' : headerRow[i]).trim();
+    const name = normalizeHeader_(headerRow[i]);
 
     let key = name;
     if (name === '') {
@@ -654,7 +1050,8 @@ function mapRowToHeaders_(headerRow, fieldMap) {
       key = PAIRED_BLANK[prevName] || '';
     }
 
-    row.push(key && fieldMap[key] !== undefined ? fieldMap[key] : '');
+    const hk = headerKey_(key);
+    row.push(hk && byKey[hk] !== undefined ? byKey[hk] : '');
     if (name !== '') prevName = name;
   }
 
@@ -695,13 +1092,6 @@ function saveToDatabase(params, calc, config) {
 
   const ss = SpreadsheetApp.openById(dbId);
   const edition = getEditionInfo_(config);
-  const customAnswers = params.customAnswers || {};
-
-  // カスタム質問のラベルから、DBの固定列に対応する値を拾う
-  const byLabel = {};
-  (config.customQuestions || []).forEach(function (q) {
-    byLabel[q.label] = customAnswers[q.id] || '';
-  });
 
   const record = {
     '開催回ID':         edition.editionId,
@@ -717,8 +1107,9 @@ function saveToDatabase(params, calc, config) {
     '出展カテゴリ':     params.category || '',
     '出展名':           params.exhibitorName || '',
     '出展ブース':       calc.boothName || '',
-    '出展メニュー名':   byLabel['出展メニュー名'] || '',
-    '自己紹介':         byLabel['自己紹介'] || '',
+    // 質問名が変わっても入るよう、質問の役割（出展メニュー・自己紹介）で決まった列へ入れる
+    '出展メニュー名':   roleAnswer_(params, config, 'menu'),
+    '自己紹介':         roleAnswer_(params, config, 'intro'),
     '持ち込み物品':     params.equipment || '',
     'SNS':              formatSnsLinks(params.snsLinks),
     '写真掲載可否':     params.photoPermission || '',
@@ -742,6 +1133,9 @@ function saveToDatabase(params, calc, config) {
     'LINE表示名':       params.lineDisplayName || '',
     '登録元':           'form'
   };
+  // 自由な質問の答えはすべて残す（前回の内容を呼び出すときに使う）
+  const answerList = customAnswerList_(params, config);
+  record[DB_ANSWERS_COLUMN] = answerList.length ? JSON.stringify(answerList) : '';
 
   return writeDatabaseRecord_(ss, record, edition, config);
 }
@@ -1174,8 +1568,13 @@ function sendConfirmationEmail(params, calc, config) {
     submittedAt:   params.submittedAt || '',
     exhibitorName: params.exhibitorName || ''
   };
+  // 差し込みは質問の id・いまの質問名・前の質問名のどれでも使えるようにする
+  // （質問名を変えても、前の名前の {{…}} が空にならないため）
   (config.customQuestions || []).forEach(function (q) {
-    variables[q.id] = customAnswers[q.id] || '';
+    const answer = customAnswers[q.id] || '';
+    [q.id, q.label].concat(aliasesOf_(q)).forEach(function (key) {
+      if (key && !(key in variables)) variables[key] = answer;
+    });
   });
 
   // 写真が届いていない場合の案内文
@@ -1376,7 +1775,7 @@ function handleVerifyAuthCode(params, config) {
 
   CacheService.getScriptCache().remove(key);
 
-  return { success: true, list: searchApplicantRecords(name, email, config) };
+  return { success: true, list: searchApplicantRecords(name, email, config, { fill: true }) };
 }
 
 function authCacheKey_(name, email) {
@@ -1387,11 +1786,114 @@ function authCacheKey_(name, email) {
  * 過去の申込データを検索します。
  * データベースがあればそちらを（開催回をまたいで）検索し、
  * 無ければ受付スプレッドシートを検索します。
+ *
+ * options.fill が true のときは、データベースに答えが残っていない申込
+ * （この仕組みより前の申込や、質問名を変えた後の申込）について、
+ * その回の受付シートから出展メニュー・自己紹介・自由な質問の答え・SNSを補います。
+ * 認証コードを送るだけのとき（件数が分かればよいとき）は補いません。
  */
-function searchApplicantRecords(name, email, config) {
+function searchApplicantRecords(name, email, config, options) {
   const fromDb = searchDatabaseRecords_(name, email, config);
-  if (fromDb.length) return fromDb;
-  return searchReceptionRecords_(name, email, config);
+  if (!fromDb.length) return searchReceptionRecords_(name, email, config);
+  if (!(options && options.fill)) return fromDb;
+  try {
+    return fillFromReceptionSheets_(fromDb, name, email, config);
+  } catch (err) {
+    console.error('fillFromReceptionSheets_ error:', err);
+    return fromDb;
+  }
+}
+
+/** 呼び出した申込に、補う必要がある答えが欠けているか */
+function needsReceptionFill_(record) {
+  return !record.menu || !record.intro || !record.snsLinks ||
+         !(Array.isArray(record.answers) && record.answers.length);
+}
+
+/**
+ * 答えが欠けている申込を、その回の受付シートから補います。
+ * 開催回ごとの受付シートは、データベースの events シート（受付スプレッドシートID）から探し、
+ * いまの回は設定の受付シートを使います。申込は「メールアドレス＋申込日時」で突き合わせます。
+ */
+function fillFromReceptionSheets_(records, name, email, config) {
+  const targets = records.filter(needsReceptionFill_);
+  if (!targets.length) return records;
+
+  const sheetIds = receptionSheetIdsByEdition_(config);
+  const bySheet  = {};
+  targets.forEach(function (r) {
+    const id = sheetIds[r.editionId] || '';
+    if (id) (bySheet[id] = bySheet[id] || []).push(r);
+  });
+
+  Object.keys(bySheet).forEach(function (sheetId) {
+    let found;
+    try {
+      found = searchReceptionSheet_(sheetId, name, email, config, '');
+    } catch (err) {
+      console.warn('受付シートを読めませんでした: ' + sheetId, err);
+      return;
+    }
+    byKeyFill_(bySheet[sheetId], found);
+  });
+
+  return records;
+}
+
+/** 申込日時で突き合わせて、空いているところだけ受付シートの値で埋めます */
+function byKeyFill_(records, receptionRecords) {
+  const byDate = {};
+  receptionRecords.forEach(function (r) { byDate[dateKey_(r.submittedAt)] = r; });
+
+  records.forEach(function (r) {
+    const src = byDate[dateKey_(r.submittedAt)];
+    if (!src) return;
+    ['menu', 'intro', 'snsLinks', 'exhibitorName', 'equipment', 'photoPermission', 'profileImageUrl'].forEach(function (k) {
+      if (!r[k] && src[k]) r[k] = src[k];
+    });
+    if (!(Array.isArray(r.answers) && r.answers.length) && src.answers && src.answers.length) {
+      r.answers = src.answers;
+    }
+  });
+}
+
+/** 開催回ID → その回の受付スプレッドシートID（いまの回は設定の受付シート） */
+function receptionSheetIdsByEdition_(config) {
+  const map = {};
+  const dbId = getDatabaseSpreadsheetId_(config);
+  if (dbId) {
+    try {
+      const sheet = SpreadsheetApp.openById(dbId).getSheetByName(DB_SHEET_EVENTS);
+      if (sheet && sheet.getLastRow() >= 2) {
+        const headers = sheetHeaders_(sheet);
+        const iId  = headers.indexOf('開催回ID');
+        const iSs  = headers.indexOf('受付スプレッドシートID');
+        if (iId >= 0 && iSs >= 0) {
+          sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length).getValues().forEach(function (row) {
+            const id = String(row[iId] || '').trim();
+            const ss = String(row[iSs] || '').trim();
+            if (id && ss) map[id] = ss;
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('events シートを読めませんでした:', err);
+    }
+  }
+  const current = getEditionInfo_(config).editionId;
+  if (current && config.spreadsheetId) map[current] = config.spreadsheetId;
+  return map;
+}
+
+/** データベースに残した自由な質問の答え（JSON）を配列で返します */
+function parseAnswerList_(value) {
+  const list = safeParseJson_(value, []);
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter(function (a) { return a && a.answer !== undefined && a.answer !== null && String(a.answer) !== ''; })
+    .map(function (a) {
+      return { id: a.id || '', label: a.label || '', role: a.role || '', answer: String(a.answer) };
+    });
 }
 
 function searchDatabaseRecords_(name, email, config) {
@@ -1431,10 +1933,12 @@ function searchDatabaseRecords_(name, email, config) {
           boothName:       col(row, '出展ブース'),
           menu:            col(row, '出展メニュー名'),
           intro:           col(row, '自己紹介'),
+          answers:         parseAnswerList_(col(row, DB_ANSWERS_COLUMN)),
           equipment:       col(row, '持ち込み物品'),
           photoPermission: col(row, '写真掲載可否'),
           eventName:       col(row, 'イベント名') || col(row, '開催回'),
           edition:         col(row, '開催回'),
+          editionId:       String(col(row, '開催回ID') || ''),
           submittedAt:     formatCellDate_(col(row, '申込日時')),
           profileImageUrl: col(row, 'プロフィール写真'),
           snsLinks:        col(row, 'SNS')
@@ -1449,52 +1953,59 @@ function searchDatabaseRecords_(name, email, config) {
 
 function searchReceptionRecords_(name, email, config) {
   try {
-    const sheet = SpreadsheetApp.openById(config.spreadsheetId).getSheetByName(RECEPTION_SHEET_NAME);
-    if (!sheet || sheet.getLastRow() < 2) return [];
-
-    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-    const rows    = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
-
-    const col = function (row, headerName) {
-      const i = headers.indexOf(headerName);
-      return i >= 0 ? row[i] : '';
-    };
-
-    const targetName  = String(name).replace(/\s/g, '');
-    const targetEmail = normalizeEmail_(email);
-    const eventName   = (config.event && config.event.name) || '';
-
-    return rows
-      .filter(function (row) {
-        return normalizeEmail_(col(row, 'メールアドレス')) === targetEmail &&
-               String(col(row, '氏名')).replace(/\s/g, '') === targetName;
-      })
-      .map(function (row) {
-        return {
-          name:            col(row, '氏名'),
-          furigana:        col(row, 'フリガナ'),
-          email:           col(row, 'メールアドレス'),
-          phone:           col(row, '電話番号'),
-          postalCode:      col(row, '郵便番号'),
-          address:         col(row, '住所'),
-          exhibitorName:   col(row, '出展名'),
-          category:        col(row, '出展カテゴリ'),
-          boothName:       col(row, '出展ブース'),
-          menu:            col(row, '出展メニュー名'),
-          intro:           col(row, '自己紹介'),
-          equipment:       col(row, '持ち込み物品'),
-          photoPermission: col(row, '写真掲載可否'),
-          eventName:       eventName,
-          edition:         '',
-          submittedAt:     formatCellDate_(col(row, '申込日時')),
-          profileImageUrl: col(row, 'プロフィール写真'),
-          snsLinks:        col(row, 'SNS')
-        };
-      });
+    const eventName = (config.event && config.event.name) || '';
+    return searchReceptionSheet_(config.spreadsheetId, name, email, config, eventName)
+      .sort(function (a, b) { return String(b.submittedAt).localeCompare(String(a.submittedAt)); });
   } catch (err) {
     console.error('searchReceptionRecords_ error:', err);
     return [];
   }
+}
+
+/**
+ * 受付シート1つから、名前とメールアドレスが一致する申込を探します。
+ * 見出しの表記ゆれや、質問名を変える前の見出しも探します（出展メニュー名 → 出展メニュー など）。
+ */
+function searchReceptionSheet_(spreadsheetId, name, email, config, eventName) {
+  const sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(RECEPTION_SHEET_NAME);
+  if (!sheet || sheet.getLastRow() < 2) return [];
+
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const rows    = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
+  const read    = headerReader_(headers);
+
+  const targetName  = String(name).replace(/\s/g, '');
+  const targetEmail = normalizeEmail_(email);
+
+  return rows
+    .filter(function (row) {
+      return normalizeEmail_(read(row, 'メールアドレス')) === targetEmail &&
+             String(read(row, '氏名')).replace(/\s/g, '') === targetName;
+    })
+    .map(function (row) {
+      return {
+        name:            read(row, '氏名'),
+        furigana:        read(row, 'フリガナ'),
+        email:           read(row, 'メールアドレス'),
+        phone:           read(row, '電話番号'),
+        postalCode:      read(row, '郵便番号'),
+        address:         read(row, '住所'),
+        exhibitorName:   read(row, '出展名'),
+        category:        read(row, '出展カテゴリ'),
+        boothName:       read(row, '出展ブース'),
+        menu:            roleAnswerFromRow_(read, row, config, 'menu'),
+        intro:           roleAnswerFromRow_(read, row, config, 'intro'),
+        answers:         answersFromReceptionRow_(read, row, config),
+        equipment:       read(row, '持ち込み物品'),
+        photoPermission: read(row, ['写真掲載可否', '写真可否']),
+        eventName:       eventName,
+        edition:         '',
+        editionId:       '',
+        submittedAt:     formatCellDate_(read(row, '申込日時')),
+        profileImageUrl: read(row, 'プロフィール写真'),
+        snsLinks:        read(row, 'SNS')
+      };
+    });
 }
 
 // ================================================================
@@ -1508,11 +2019,7 @@ function handleGetExhibitors(config) {
 
     const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
     const rows    = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
-
-    const col = function (row, headerName) {
-      const i = headers.indexOf(headerName);
-      return i >= 0 ? row[i] : '';
-    };
+    const col     = headerReader_(headers);
 
     // キャンセル・キャンセル待ちの方は載せない
     const exhibitors = rows
@@ -1526,11 +2033,11 @@ function handleGetExhibitors(config) {
           category:        col(row, '出展カテゴリ'),
           booth:           col(row, '出展ブース'),
           seatNo:          col(row, '座席番号'),
-          menu:            col(row, '出展メニュー名'),
-          intro:           col(row, '自己紹介'),
+          menu:            roleAnswerFromRow_(col, row, config, 'menu'),
+          intro:           roleAnswerFromRow_(col, row, config, 'intro'),
           sns:             col(row, 'SNS'),
           photoUrl:        col(row, 'プロフィール写真'),
-          photoPermission: col(row, '写真掲載可否')
+          photoPermission: col(row, ['写真掲載可否', '写真可否'])
         };
       });
 
@@ -1556,9 +2063,9 @@ function handleClearCache(params) {
   clearConfigCache();
   CacheService.getScriptCache().remove(BOOTH_STATUS_CACHE_KEY);
 
-  const result = { success: true, message: '設定キャッシュをクリアしました', addedColumns: [] };
+  const result = { success: true, message: '設定キャッシュをクリアしました', addedColumns: [], renamedColumns: [] };
 
-  // 質問を増やした場合などに、申込を待たずに受付シートの見出しを追加しておく
+  // 質問を増やした・質問名を変えた場合などに、申込を待たずに受付シートの見出しを合わせておく
   try {
     const config = getConfig();
     const sheet  = config.spreadsheetId
@@ -1568,9 +2075,9 @@ function handleClearCache(params) {
       const lock = LockService.getScriptLock();
       lock.waitLock(30000);
       try {
-        const before = sheet.getLastColumn();
-        const after  = ensureReceptionHeaders_(sheet, config);
-        result.addedColumns = after.slice(before);
+        const synced = syncReceptionHeaders_(sheet, config);
+        result.addedColumns   = synced.added;
+        result.renamedColumns = synced.renamed.map(function (r) { return { from: r.from, to: r.to }; });
       } finally {
         lock.releaseLock();
       }
@@ -1631,8 +2138,8 @@ function buildBoothStatus_(config, counts) {
  *
  * 管理画面の「次の開催をはじめる」から呼ばれます。
  * - いま使っている受付シートと同じフォルダに作ります
- * - 1行目の見出しも、いまの受付シートからそのまま写します
- *   （見出しが取れない場合だけ、設定から組み立てます）
+ * - 1行目の見出しは、前回のシートを写さず、いまのフォームの質問と
+ *   事務局用の列の設定から新しく組み立てます（使わなくなった列を持ち越さないため）
  *
  * format=html を付けると、ブラウザで開いて結果を確認できる画面を返します。
  */
@@ -1662,27 +2169,19 @@ function createReceptionSpreadsheet_(config, requestedName) {
   const name    = sanitizeFileName_(requestedName) ||
                   sanitizeFileName_((edition.eventName || 'イベント') + ' 申込');
 
-  // いまの受付シートの見出しを引き継ぐ（列の並びを変えないため）
-  let headers = null;
-  let sameFolder = null;
+  // 見出しは、いまのフォームと事務局用の列の設定から新しく作る（前回のシートは写さない）
+  const headers = buildReceptionHeaders(config);
 
+  // 置き場所だけ、いまの受付シートと同じフォルダにする
+  let sameFolder = null;
   if (config.spreadsheetId) {
     try {
-      const cur   = SpreadsheetApp.openById(config.spreadsheetId);
-      const sheet = cur.getSheetByName(RECEPTION_SHEET_NAME);
-      if (sheet && sheet.getLastColumn() > 0) {
-        headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-      }
       const parents = DriveApp.getFileById(config.spreadsheetId).getParents();
       if (parents.hasNext()) sameFolder = parents.next();
     } catch (e) {
-      console.warn('いまの受付シートを参照できませんでした:', e);
+      console.warn('いまの受付シートの場所を確かめられませんでした:', e);
     }
   }
-
-  // 前回の見出し（並べ替えやスタッフ用の列を含む）に、いまのフォームで足りない見出しを右端に足す
-  if (!headers || !headers.length) headers = [];
-  headers = headers.concat(missingReceptionHeaders_(headers, buildReceptionHeaders(config)));
 
   const ss    = SpreadsheetApp.create(name);
   const sheet = ss.getSheets()[0];
@@ -1892,6 +2391,7 @@ function migrateReceptionToDatabase() {
   const headers = src.getRange(1, 1, 1, src.getLastColumn()).getValues()[0];
   const rows    = src.getRange(2, 1, src.getLastRow() - 1, src.getLastColumn()).getValues();
   const resolved = resolveReceptionHeaders_(headers);
+  const read     = headerReader_(headers);
 
   const col = function (row, name) {
     const i = resolved.indexOf(name);
@@ -1955,8 +2455,8 @@ function migrateReceptionToDatabase() {
       '出展カテゴリ':     col(row, '出展カテゴリ'),
       '出展名':           col(row, '出展名'),
       '出展ブース':       col(row, '出展ブース'),
-      '出展メニュー名':   col(row, '出展メニュー名'),
-      '自己紹介':         col(row, '自己紹介'),
+      '出展メニュー名':   roleAnswerFromRow_(read, row, config, 'menu'),
+      '自己紹介':         roleAnswerFromRow_(read, row, config, 'intro'),
       '持ち込み物品':     col(row, '持ち込み物品'),
       'SNS':              col(row, 'SNS'),
       '写真掲載可否':     col(row, '写真掲載可否'),
@@ -1975,13 +2475,15 @@ function migrateReceptionToDatabase() {
       '入金確認':         col(row, '入金確認'),
       '入金日':           formatCellDate_(col(row, '入金日')),
       'ステータス':       String(col(row, 'ステータス') || '').trim() ||
-                          (String(col(row, '入金確認') || '').trim() ? '入金済' : STATUS_APPLIED),
+                          (isPaidRow_(read, row) ? '入金済' : STATUS_APPLIED),
       'スタッフメモ':     col(row, 'スタッフメモ'),
       'LINEユーザーID':   col(row, 'LINEユーザーID'),
       'LINE表示名':       col(row, 'LINE表示名'),
       '登録元':           'migration',
       '登録日時':         now
     };
+    const answerList = answersFromReceptionRow_(read, row, config);
+    record[DB_ANSWERS_COLUMN] = answerList.length ? JSON.stringify(answerList) : '';
 
     newRows.push(rowFromRecord_(appHeaders, record));
   });
@@ -2015,7 +2517,7 @@ function resolveReceptionHeaders_(headers) {
   const out = [];
   let prev = '';
   for (let i = 0; i < headers.length; i++) {
-    const name = String(headers[i] === null || headers[i] === undefined ? '' : headers[i]).trim();
+    const name = normalizeHeader_(headers[i]);
     if (name === '') {
       out.push(prev === '懇親会出欠' ? '懇親会人数' : (prev === '二次会出欠' ? '二次会人数' : ''));
     } else {
@@ -2305,8 +2807,11 @@ function buildExhibitorRows_(appHeaders, appRows, existing, exHeaders) {
 }
 
 /**
- * 【任意】開催が終わったあとに、受付スプシの最終状態（座席番号・入金など）を
- * データベースへ反映します。申込日時をキーに既存行を更新します。
+ * 受付シートの最新の状態（座席番号・入金など）をデータベースへ反映します。
+ * 申込日時とメールアドレスで、データベースの申込と突き合わせます。
+ *
+ * あわせて、データベースで空になっている「出展メニュー名」「自己紹介」「自由な質問の回答」を
+ * 受付シートの答えで埋めます（質問名を変えた後の申込で入らなかった分の穴埋め。何度実行しても大丈夫です）。
  */
 function syncReceptionUpdatesToDatabase() {
   const config = getConfig();
@@ -2319,72 +2824,95 @@ function syncReceptionUpdatesToDatabase() {
     );
 
   const edition = getEditionInfo_(config);
-  const src = SpreadsheetApp.openById(config.spreadsheetId).getSheetByName(RECEPTION_SHEET_NAME);
-  const dbSheet = SpreadsheetApp.openById(dbId).getSheetByName(DB_SHEET_APPLICATIONS);
-  if (!src || !dbSheet || src.getLastRow() < 2 || dbSheet.getLastRow() < 2) {
+  const src   = SpreadsheetApp.openById(config.spreadsheetId).getSheetByName(RECEPTION_SHEET_NAME);
+  const dbSs  = SpreadsheetApp.openById(dbId);
+  const dbSheet = ensureDbSheet_(dbSs, DB_SHEET_APPLICATIONS, DB_APPLICATION_HEADERS);
+  if (!src || src.getLastRow() < 2 || dbSheet.getLastRow() < 2) {
     console.log('同期対象がありません。');
-    return;
+    return { updated: 0, filled: 0 };
   }
 
-  const srcHeaders = resolveReceptionHeaders_(src.getRange(1, 1, 1, src.getLastColumn()).getValues()[0]);
+  const srcHeaders = src.getRange(1, 1, 1, src.getLastColumn()).getValues()[0];
   const srcRows    = src.getRange(2, 1, src.getLastRow() - 1, src.getLastColumn()).getValues();
-  const srcCol = function (row, name) {
-    const i = srcHeaders.indexOf(name);
-    return i >= 0 ? row[i] : '';
-  };
+  const read       = headerReader_(srcHeaders);
 
-  const dbHeaders = dbSheet.getRange(1, 1, 1, dbSheet.getLastColumn()).getValues()[0];
-  const dbRows    = dbSheet.getRange(2, 1, dbSheet.getLastRow() - 1, dbSheet.getLastColumn()).getValues();
+  const dbHeaders = sheetHeaders_(dbSheet);
+  const dbRows    = dbSheet.getRange(2, 1, dbSheet.getLastRow() - 1, dbHeaders.length).getValues();
 
   const idxEdition = dbHeaders.indexOf('開催回ID');
   const idxMail    = dbHeaders.indexOf('メールアドレス');
   const idxDate    = dbHeaders.indexOf('申込日時');
 
+  const dbRowByKey = {};
+  dbRows.forEach(function (r, i) {
+    const k = [String(r[idxEdition] || ''), normalizeEmail_(r[idxMail]), dateKey_(r[idxDate])].join('|');
+    if (!(k in dbRowByKey)) dbRowByKey[k] = i;
+  });
+
+  const setCell = function (i, name, value) {
+    const c = dbHeaders.indexOf(name);
+    if (c < 0) return false;
+    dbSheet.getRange(i + 2, c + 1).setValue(value);
+    dbRows[i][c] = value;
+    return true;
+  };
+  const dbValue = function (i, name) {
+    const c = dbHeaders.indexOf(name);
+    return c >= 0 ? dbRows[i][c] : '';
+  };
+  const isBlank = function (v) { return v === '' || v === null || v === undefined; };
+
   const targets = ['座席番号', '合計金額', '入金確認', '入金日', 'スタッフメモ'];
   let updated = 0;
+  let filled  = 0;
 
   srcRows.forEach(function (row) {
     const key = [
       edition.editionId,
-      normalizeEmail_(srcCol(row, 'メールアドレス')),
-      dateKey_(srcCol(row, '申込日時'))
+      normalizeEmail_(read(row, 'メールアドレス')),
+      dateKey_(read(row, '申込日時'))
     ].join('|');
+    const i = dbRowByKey[key];
+    if (i === undefined) return;
 
-    for (let i = 0; i < dbRows.length; i++) {
-      const dbKey = [
-        String(dbRows[i][idxEdition] || ''),
-        normalizeEmail_(dbRows[i][idxMail]),
-        dateKey_(dbRows[i][idxDate])
-      ].join('|');
+    targets.forEach(function (name) {
+      const value = name === '入金日' ? formatCellDate_(read(row, name)) : read(row, name);
+      if (!isBlank(value)) setCell(i, name, value);
+    });
 
-      if (dbKey !== key) continue;
+    // ステータス: 受付シートに書いてあればそれを使い、入金確認か入金日があれば「入金済」にする
+    // （キャンセル・キャンセル待ちの行は入金済にしない）
+    let status = String(read(row, STATUS_COLUMN) || '').trim();
+    if (isPaidRow_(read, row) && status.indexOf('キャンセル') < 0) status = '入金済';
+    if (status) setCell(i, STATUS_COLUMN, status);
 
-      targets.forEach(function (name) {
-        const dbIdx = dbHeaders.indexOf(name);
-        if (dbIdx < 0) return;
-        const value = name === '入金日' ? formatCellDate_(srcCol(row, name)) : srcCol(row, name);
-        if (value !== '' && value !== null && value !== undefined) {
-          dbSheet.getRange(i + 2, dbIdx + 1).setValue(value);
-        }
-      });
-
-      // ステータス: 受付シートに書いてあればそれを使い、入金確認があれば「入金済」にする
-      // （キャンセル・キャンセル待ちの行は入金済にしない）
-      const statusIdx = dbHeaders.indexOf('ステータス');
-      if (statusIdx >= 0) {
-        let status = String(srcCol(row, 'ステータス') || '').trim();
-        if (String(srcCol(row, '入金確認') || '').trim() && status.indexOf('キャンセル') < 0) {
-          status = '入金済';
-        }
-        if (status) dbSheet.getRange(i + 2, statusIdx + 1).setValue(status);
-      }
-
-      updated++;
-      break;
+    // 答えの穴埋め（データベースが空のときだけ）
+    let didFill = false;
+    ['menu', 'intro'].forEach(function (role) {
+      const column = QUESTION_ROLES[role].dbColumn;
+      if (!isBlank(dbValue(i, column))) return;
+      const v = roleAnswerFromRow_(read, row, config, role);
+      if (!isBlank(v) && setCell(i, column, v)) didFill = true;
+    });
+    if (isBlank(dbValue(i, DB_ANSWERS_COLUMN))) {
+      const list = answersFromReceptionRow_(read, row, config);
+      if (list.length && setCell(i, DB_ANSWERS_COLUMN, JSON.stringify(list))) didFill = true;
     }
+    if (didFill) filled++;
+
+    updated++;
   });
 
-  console.log('同期完了: ' + updated + '件を更新しました。');
+  // 出展者マスタの「最新出展メニュー名」なども数え直す
+  if (filled) refreshExhibitorsFromApplications_(dbSs);
+
+  console.log('同期完了: ' + updated + '件を更新しました（うち答えを埋めたもの ' + filled + '件）。');
+  return { updated: updated, filled: filled };
+}
+
+/** 入金済みの行か（「入金確認」か「入金日」のどちらかに書いてあれば入金済みとみなす） */
+function isPaidRow_(read, row) {
+  return !!String(read(row, '入金確認') || '').trim() || !!formatCellDate_(read(row, '入金日'));
 }
 
 // ================================================================
@@ -2539,9 +3067,12 @@ function testReceptionColumnMapping() {
     console.log((i + 1) + '列目 [' + (h || '(空欄)') + '] → ' + row[i]);
   });
 
-  const missing = missingReceptionHeaders_(headerRow, buildReceptionHeaders(config));
-  console.log(missing.length
-    ? '次の申込で右端に追加される見出し: ' + missing.join(', ')
+  const plan = planReceptionHeaders_(headerRow, buildReceptionColumns_(config));
+  plan.renamed.forEach(function (r) {
+    console.log('次の申込で書き換える見出し: ' + r.from + ' → ' + r.to);
+  });
+  console.log(plan.added.length
+    ? '次の申込で右端に追加される見出し: ' + plan.added.join(', ')
     : '足りない見出しはありません');
 }
 

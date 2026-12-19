@@ -748,23 +748,114 @@ console.log('\n[15] キャンセル待ちの受付とメール');
   ok('通常のメール文面は変わらない', body.email.confirmationBodyTemplate === config.email.confirmationBodyTemplate);
 }
 
-console.log('\n[16] データベースに残す質問の注意');
+console.log('\n[16] 質問文を変えたとき・前回の内容の呼び出しで使う質問');
 {
-  const { doc, window } = await boot();
-  const items = [...doc.querySelectorAll('#questionList .item')];
-  const menuItem = items.find(el => el.querySelector('input').value === '出展メニュー名');
-  const note = menuItem.querySelector('.note');
-  ok('「出展メニュー名」に注意が付く', !!note && note.textContent.includes('前回の内容を呼び出す'), note?.textContent);
+  const { doc, window, saved } = await boot();
+  const items = () => [...doc.querySelectorAll('#questionList .item')];
+  const itemOf = label => items().find(el => el.querySelector('input').value === label);
+  const roleOf = label => itemOf(label).querySelector('select').value;
 
+  ok('「出展メニュー名」は出展メニューとして使う（質問文から推測）', roleOf('出展メニュー名') === 'menu', roleOf('出展メニュー名'));
+  ok('「自己紹介」は自己紹介として使う', roleOf('自己紹介') === 'intro');
+
+  const menuItem = itemOf('出展メニュー名');
+  const note = menuItem.querySelector('.note');
+  ok('変える前は案内を出さない', note.classList.contains('hidden'));
   const input = menuItem.querySelector('input');
-  input.value = 'メニュー';
-  input.dispatchEvent(new window.Event('input'));
-  ok('質問文を変えると警告に変わる', note.classList.contains('note-warn') && note.textContent.includes('残らず'),
-     note.textContent);
+  input.value = '出展メニュー';
+  input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  ok('質問文を変えると、見出しを書き換えると知らせる', !note.classList.contains('hidden') &&
+     note.textContent.includes('「出展メニュー名」を「出展メニュー」に書き換えます'), note.textContent);
 
   doc.getElementById('addQuestion').dispatchEvent(new window.Event('click'));
-  const added = [...doc.querySelectorAll('#questionList .item')].at(-1);
-  ok('新しく足した質問には付かない', added.querySelector('.note').classList.contains('hidden'));
+  const added = items().at(-1);
+  ok('新しく足した質問には案内が付かない', added.querySelector('.note').classList.contains('hidden'));
+  ok('新しく足した質問は「使わない」', added.querySelector('select').value === '');
+  const addedInput = added.querySelector('input');
+  addedInput.value = 'ひとこと紹介';
+  addedInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+
+  // 足した質問を自己紹介として使うと、もとの自己紹介からは外れる
+  const sel = items().at(-1).querySelector('select');
+  sel.value = 'intro';
+  sel.dispatchEvent(new window.Event('change', { bubbles: true }));
+  ok('自己紹介として使う質問は1つだけ', roleOf('自己紹介') === '' && roleOf('ひとこと紹介') === 'intro');
+
+  doc.getElementById('saveBtn').dispatchEvent(new window.Event('click'));
+  await wait(120);
+  let body = lastSaved(saved);
+  const q = id => body.customQuestions.find(x => x.id === id);
+  ok('新しい質問文で保存される', !!q('出展メニュー') && !q('出展メニュー名'));
+  ok('前の質問文を残す（受付シートの見出しを書き換えるため）', JSON.stringify(q('出展メニュー').aliases) === '["出展メニュー名"]',
+     JSON.stringify(q('出展メニュー').aliases));
+  ok('役割が保存される', q('出展メニュー').role === 'menu' && q('自己紹介').role === '' && q('ひとこと紹介').role === 'intro');
+  ok('変えていない質問には前の名前が付かない', !('aliases' in q('自己紹介')));
+
+  // 保存した後にもう一度変えると、前の名前が増えていく
+  const again = itemOf('出展メニュー').querySelector('input');
+  again.value = 'メニュー内容';
+  again.dispatchEvent(new window.Event('input', { bubbles: true }));
+  ok('保存した名前から変えたと知らせる', itemOf('メニュー内容').querySelector('.note').textContent.includes('「出展メニュー」を「メニュー内容」'));
+  doc.getElementById('saveBtn').dispatchEvent(new window.Event('click'));
+  await wait(120);
+  body = lastSaved(saved);
+  ok('前の名前は2つとも残る', JSON.stringify(body.customQuestions.find(x => x.id === 'メニュー内容').aliases) === '["出展メニュー名","出展メニュー"]');
+}
+
+console.log('\n[16b] 受付シートの事務局用の列');
+{
+  const { doc, window, saved } = await boot();
+  const rows = () => [...doc.querySelectorAll('#staffColumnList .staff-row')];
+  const names = () => rows().map(r => r.querySelector('input[type=text]').value);
+  const rowOf = n => rows().find(r => r.querySelector('input[type=text]').value === n);
+
+  ok('設定が無いときは、いま使っている列が入っている', names().join(',') === '座席番号,ステータス,出展金額,懇親会費,入金確認,入金日,スタッフメモ', names().join(','));
+  ok('使っていた列はオン', ['座席番号', '出展金額', '懇親会費', '入金日', 'スタッフメモ'].every(n => rowOf(n).querySelector('input[type=checkbox]').checked));
+  ok('入金確認はオフ（入金日と同じ役目）', !rowOf('入金確認').querySelector('input[type=checkbox]').checked);
+  const status = rowOf('ステータス');
+  ok('ステータスはオフにできない', status.querySelector('input[type=checkbox]').disabled && status.querySelector('input[type=checkbox]').checked);
+  ok('ステータスは名前も変えられない・削除できない', status.querySelector('input[type=text]').readOnly && !status.querySelector('.btn-del'));
+
+  // 列を足す・切る・名前を変える
+  doc.getElementById('addStaffColumn').dispatchEvent(new window.Event('click'));
+  const newRow = rows().at(-1);
+  const newName = newRow.querySelector('input[type=text]');
+  newName.value = '担当者';
+  newName.dispatchEvent(new window.Event('input', { bubbles: true }));
+  const pos = newRow.querySelector('select');
+  pos.value = 'left';
+  pos.dispatchEvent(new window.Event('change', { bubbles: true }));
+
+  const fee = rowOf('出展金額').querySelector('input[type=checkbox]');
+  fee.checked = false;
+  fee.dispatchEvent(new window.Event('change', { bubbles: true }));
+  ok('切った列は薄く表示', rowOf('出展金額').classList.contains('off'));
+
+  const memo = rowOf('スタッフメモ').querySelector('input[type=text]');
+  memo.value = '事務局メモ';
+  memo.dispatchEvent(new window.Event('input', { bubbles: true }));
+  ok('名前を変えると、見出しを書き換えると知らせる', rowOf('事務局メモ').querySelector('.note').textContent.includes('「スタッフメモ」を「事務局メモ」'));
+
+  doc.getElementById('saveBtn').dispatchEvent(new window.Event('click'));
+  await wait(120);
+  const body = lastSaved(saved);
+  const col = n => body.staffColumns.find(c => c.name === n);
+  ok('足した列が保存される', JSON.stringify(col('担当者')) === '{"name":"担当者","enabled":true,"position":"left"}', JSON.stringify(col('担当者')));
+  ok('切った列はオフで保存される', col('出展金額').enabled === false);
+  ok('前の名前を残す', JSON.stringify(col('事務局メモ').aliases) === '["スタッフメモ"]');
+  ok('ステータスは必ずオン', col('ステータス').enabled === true);
+
+  // 申込フォームの答えと同じ名前は使えない
+  doc.getElementById('addStaffColumn').dispatchEvent(new window.Event('click'));
+  const bad = rows().at(-1).querySelector('input[type=text]');
+  bad.value = '氏名';
+  bad.dispatchEvent(new window.Event('input', { bubbles: true }));
+  const count = saved.length;
+  doc.getElementById('saveBtn').dispatchEvent(new window.Event('click'));
+  await wait(60);
+  ok('フォームの答えと同じ名前だと保存しない', saved.length === count);
+  ok('理由が分かる', doc.getElementById('toast').textContent.includes('申込フォームの答えの列と同じ名前'),
+     doc.getElementById('toast').textContent);
 }
 
 console.log('\n[17] 保存のあと、受付シートに見出しを足したら知らせる');
@@ -782,6 +873,20 @@ console.log('\n[17] 保存のあと、受付シートに見出しを足したら
   await wait(150);
   ok('反映を確かめてから一時保存を消す', gasCalls.some(u => u.includes('clear_cache')));
   ok('追加した見出しを知らせる', doc.getElementById('toast').textContent.includes('搬入の時間'),
+     doc.getElementById('toast').textContent);
+}
+{
+  const { doc, window } = await boot({
+    gas: url => url.searchParams.get('action') === 'clear_cache'
+      ? { success: true, addedColumns: [], renamedColumns: [{ from: '出展メニュー名', to: '出展メニュー' }] }
+      : { success: true }
+  });
+  const q = [...doc.querySelectorAll('#questionList .item')][0].querySelector('input');
+  q.value = '出展メニュー';
+  q.dispatchEvent(new window.Event('input', { bubbles: true }));
+  doc.getElementById('saveBtn').dispatchEvent(new window.Event('click'));
+  await wait(150);
+  ok('書き換えた見出しを知らせる', doc.getElementById('toast').textContent.includes('出展メニュー名 → 出展メニュー'),
      doc.getElementById('toast').textContent);
 }
 

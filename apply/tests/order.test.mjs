@@ -31,6 +31,11 @@ const html   = fs.readFileSync(`${REPO}/apply/index.html`, 'utf8');
 const script = fs.readFileSync(`${REPO}/apply/script.js`, 'utf8');
 const config = JSON.parse(fs.readFileSync(`${REPO}/apply/config.json`, 'utf8'));
 delete config.formOrder;   // 公開中の設定が並べ替えられていても、テストの前提は変えない
+// 質問も第1回のものに固定する（公開中の設定で質問を足したり名前を変えたりしても、同じ前提でテストできるように）
+config.customQuestions = [
+  { id: '出展メニュー名', type: 'textarea', label: '出展メニュー名', required: true, maxLength: 100 },
+  { id: '自己紹介',       type: 'textarea', label: '自己紹介',       required: true, maxLength: 200 }
+];
 
 let ng = 0;
 const ok = (label, cond, extra = '') => {

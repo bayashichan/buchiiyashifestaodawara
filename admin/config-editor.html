@@ -121,6 +121,17 @@
   .item-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
   .item-head .no { font-size: .78rem; font-weight: 700; color: var(--ink-soft); }
 
+  /* ============ 事務局用の列 ============ */
+  .staff-row {
+    border: 1.5px solid var(--line); border-radius: .75rem; background: #fdfcfd;
+    padding: .7rem .8rem; display: grid; grid-template-columns: auto 1fr; gap: .55rem .75rem; align-items: center;
+  }
+  .staff-row.off { background: #f6f3f5; }
+  .staff-row.off input[type=text] { color: var(--ink-soft); }
+  .staff-row .staff-opts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  .staff-row .staff-opts select { flex: 1 1 auto; width: auto; min-width: 0; }
+  .staff-row .staff-lock { flex: 1 1 100%; font-size: .78rem; line-height: 1.5; color: var(--ink-soft); }
+
   .btn {
     font: inherit; font-size: .9rem; font-weight: 700;
     border-radius: .6rem; border: 1.5px solid var(--line);
@@ -603,7 +614,7 @@
 
             <div class="note note-info">
               <strong>受付シートは自動で作られます。</strong>
-              前回と同じフォルダに、前回と同じ見出しで新しいシートができます。
+              前回と同じフォルダに新しいシートができます。見出しは、いまの申込フォームの質問と「事務局用の列」でオンにした列から作ります（前回のシートにしかない列は持ち越しません）。
               フォルダを選んだり、URLを貼ったりする必要はありません。
             </div>
 
@@ -837,9 +848,10 @@
           <p class="hint" style="margin-top:.5rem">質問の順番は、すぐ下の「↕️ 質問の並び順」で変えられます</p>
         </div>
 
-        <div class="note note-warn">
-          <strong>受付中は質問文を変えないでください。</strong>
-          質問文がそのまま集計シートの見出しになるため、途中で変えるとその質問の答えが記録されなくなります。
+        <div class="note note-info">
+          <strong>質問文がそのまま受付シートの見出しになります。</strong>
+          受付中に質問文を変えても、保存すると受付シートの見出しが新しい文に書き換わるだけで、列は増えません。
+          それまでの答えもその列に残ります。
         </div>
       </div>
     </details>
@@ -852,9 +864,26 @@
 
         <ol class="order-list" id="orderList" aria-label="申込フォームの質問の並び順"></ol>
 
-        <div class="note note-info">「いまは表示しない」と出ている項目は、フォームには出ません（オンにするとこの位置に出ます）。中に何もない見出しも、フォームには出ません。並べ替えても、受付シートの列の並びは変わりません。</div>
+        <div class="note note-info">「いまは表示しない」と出ている項目は、フォームには出ません（オンにするとこの位置に出ます）。中に何もない見出しも、フォームには出ません。並べ替えても、いまの受付シートの列の並びは変わりません（新しい開催回の受付シートは、この並び順で列を作ります）。</div>
 
         <button type="button" class="btn" id="orderReset" style="min-height:46px">はじめの並び順にもどす</button>
+      </div>
+    </details>
+
+    <!-- ========== 事務局用の列 ========== -->
+    <details class="card" id="staffCard">
+      <summary>🗂️ 受付シートの事務局用の列</summary>
+      <div class="card-body">
+        <p class="hint" style="font-size:.85rem">申込フォームの答えとは別に、事務局が書き込むための列です（座席番号・入金日など）。<strong>オン</strong>にした列を受付シートに作ります。</p>
+
+        <div id="staffColumnList" style="display:flex;flex-direction:column;gap:.6rem"></div>
+        <button type="button" class="btn btn-add" id="addStaffColumn">＋ 列を追加</button>
+
+        <div class="note note-info">
+          新しい開催回の受付シートは、申込フォームの質問と、ここで<strong>オン</strong>にした列だけで作ります（前回のシートにしかない列は持ち越しません）。<br>
+          受付中のシートでは、オンにした列が無ければ右端に足します。オフにしても、いまある列や書き込んだ内容は消しません。要らない列はシートで削除してください（オフにしておけば、もう戻ってきません）。<br>
+          「ステータス」は残り枠を数えるのに使うため、オフにできません。キャンセルの方は、この列を「キャンセル」にしてください。
+        </div>
       </div>
     </details>
 
@@ -1149,8 +1178,42 @@ const DEFAULT_WAITLIST_BODY = [
   '{{eventName}} 運営事務局'
 ].join('\n');
 
-// 出展者データベースに記録し、次回の「前回の内容を呼び出す」で使う質問
-const DB_KEY_QUESTIONS = ['出展メニュー名', '自己紹介'];
+// 自由な質問の「役割」。出展者データベースの決まった列に残し、次回「前回の内容を呼び出す」で使う
+// （gas/Code.gs の QUESTION_ROLES と同じ。質問名を変えても、役割が同じなら前回の答えが入る）
+const QUESTION_ROLES = [
+  ['',      'なし'],
+  ['menu',  '出展メニュー'],
+  ['intro', '自己紹介']
+];
+
+// 受付シートの事務局用の列の初期値（gas/Code.gs の DEFAULT_STAFF_COLUMNS と同じにしておく）
+// 第2回の受付シートで事務局が実際に書き込んでいた列をオンにしています
+const STATUS_COLUMN = 'ステータス';
+const DEFAULT_STAFF_COLUMNS = [
+  { name: '座席番号',     enabled: true,  position: 'left'  },
+  { name: STATUS_COLUMN,  enabled: true,  position: 'left'  },
+  { name: '出展金額',     enabled: true,  position: 'right' },
+  { name: '懇親会費',     enabled: true,  position: 'right' },
+  { name: '入金確認',     enabled: false, position: 'right' },
+  { name: '入金日',       enabled: true,  position: 'right' },
+  { name: 'スタッフメモ', enabled: true,  position: 'right' }
+];
+const STAFF_POSITIONS = [
+  ['left',  '左端（申込日時の前）'],
+  ['right', '右端（合計金額の後）']
+];
+
+// 申込フォームの答えが入る列の名前（事務局用の列には使えない）
+const FORM_COLUMN_NAMES = [
+  '申込日時', '氏名', 'フリガナ', '電話番号', '郵便番号', '住所', 'メールアドレス', '出展名', '出展カテゴリ',
+  '出展ブース', '持ち込み物品', 'プロフィール写真', '写真掲載可否', 'SNS', '追加スタッフ', '追加椅子', 'コンセント',
+  '懇親会出欠', '懇親会人数', '二次会出欠', '二次会人数', '景品提供', '景品内容', '協会会員', '備考・質問',
+  '合計金額', 'LINEユーザーID', 'LINE表示名'
+];
+
+// 読み込んだとき（保存したとき）の質問文・列の名前。変えたら前の名前を aliases に残し、
+// 受付シートの見出しを書き換えてもらう（列を増やさないため）
+let savedNames = new WeakMap();
 
 // 残り枠の設定が無いブースに入れておく初期値
 const DEFAULT_SEATS = { enabled: false, total: 10, show: true, showWhenAtMost: 0 };
@@ -1269,6 +1332,12 @@ function bindEvents() {
     renderQuestions(); markDirty();
   });
   document.getElementById('orderReset').addEventListener('click', resetFormOrder);
+  document.getElementById('addStaffColumn').addEventListener('click', () => {
+    cfg.staffColumns.push({ name: '', enabled: true, position: 'right' });
+    renderStaffColumns(); markDirty();
+    const inputs = document.querySelectorAll('#staffColumnList input[type=text]');
+    inputs[inputs.length - 1]?.focus();
+  });
 
   // 並び順の一覧は、質問文や「出す・出さない」の切り替えに合わせて書き直す
   const orderSources = '#askCard, #optionList, #f-member, #f-memberLabel';
@@ -1512,6 +1581,9 @@ async function loadConfig() {
     cfg.pricing ||= {}; cfg.pricing.options ||= {};
     cfg.booths ||= []; cfg.categories ||= [];
     cfg.standardFields ||= {}; cfg.customQuestions ||= []; cfg.email ||= {};
+    prepareStaffColumns();
+    prepareQuestionRoles();
+    rememberSavedNames();
     originalEdition = String(cfg.event.edition || '').trim();
     return true;
   } catch (err) {
@@ -1545,6 +1617,7 @@ async function save() {
       `設定を更新（${cfg.event.name || ''}）`);
 
     dirty = false;
+    rememberSavedNames();
     originalEdition = String(cfg.event.edition || '').trim();
     document.getElementById('editionWarn').hidden = true;
     document.getElementById('topState').textContent = cfg.event.edition || '';
@@ -1580,15 +1653,19 @@ async function waitForPublish(savedAt) {
 
   const refreshed = await refreshBackend();
   const added = refreshed?.addedColumns || [];
+  const renamed = refreshed?.renamedColumns || [];
 
   if (cfg.savedAt === savedAt && !dirty) {
     setStatus(live
       ? '✅ 申込フォームに反映しました（' + new Date().toLocaleTimeString('ja-JP') + '）'
       : '保存しました（反映まで数分かかることがあります）');
   }
-  if (added.length) toast('受付シートに見出しを追加しました: ' + added.join('、'));
+  const notes = [];
+  if (renamed.length) notes.push('受付シートの見出しを書き換えました: ' + renamed.map(r => `${r.from} → ${r.to}`).join('、'));
+  if (added.length) notes.push('受付シートに見出しを追加しました: ' + added.join('、'));
+  if (notes.length) toast(notes.join(' ／ '));
 
-  return { live, addedColumns: added };
+  return { live, addedColumns: added, renamedColumns: renamed };
 }
 
 // バックエンドの一時保存を消して、新しい設定を読み直してもらう
@@ -1687,12 +1764,22 @@ function collect() {
 
   // 質問
   const qs = new Set();
+  const roles = new Set();
   for (const q of cfg.customQuestions) {
     const l = String(q.label || '').trim();
     if (!l) return '質問文が空のものがあります';
-    if (qs.has(l)) return `質問「${l}」が重複しています`;
-    qs.add(l);
+    if (qs.has(nameKey(l))) return `質問「${l}」が重複しています`;
+    qs.add(nameKey(l));
+    q.label = l;
     q.id = l;
+    keepPreviousName(q, l);
+
+    q.role = QUESTION_ROLES.some(([v]) => v && v === q.role) ? q.role : '';
+    if (q.role) {
+      const roleName = QUESTION_ROLES.find(([v]) => v === q.role)[1];
+      if (roles.has(q.role)) return `「前回の内容の呼び出し」で「${roleName}」として使う質問は、1つにしてください`;
+      roles.add(q.role);
+    }
 
     const d = String(q.description || '').trim();
     if (d) q.description = d; else delete q.description;
@@ -1703,6 +1790,23 @@ function collect() {
       delete q.options;
     }
   }
+  // 事務局用の列
+  const staffSeen = new Set();
+  const formNames = new Set(FORM_COLUMN_NAMES.map(nameKey));
+  for (const c of cfg.staffColumns) {
+    const n = String(c.name || '').trim();
+    if (!n) return '事務局用の列に、名前が空のものがあります';
+    const k = nameKey(n);
+    if (staffSeen.has(k)) return `事務局用の列「${n}」が重複しています`;
+    if (formNames.has(k)) return `事務局用の列「${n}」は、申込フォームの答えの列と同じ名前です。別の名前にしてください`;
+    if (qs.has(k)) return `事務局用の列「${n}」は、自由な質問と同じ名前です。別の名前にしてください`;
+    staffSeen.add(k);
+    c.name = n;
+    c.enabled = isStatusColumn(c) || c.enabled !== false;
+    c.position = c.position === 'left' ? 'left' : 'right';
+    keepPreviousName(c, n);
+  }
+
   // 並び順（自由な質問は、いま決まったIDで書き出す）
   syncFormOrder();
   cfg.formOrder = formOrder.map(k => typeof k === 'string' ? k : `q:${k.id}`);
@@ -1791,6 +1895,7 @@ function render() {
   renderTags();
   renderOptions();
   renderQuestions();
+  renderStaffColumns();
 
   check('f-earlyBird', cfg.features.earlyBird);
   document.getElementById('earlyBirdWrap').classList.toggle('hidden', !cfg.features.earlyBird);
@@ -2135,23 +2240,25 @@ function renderQuestions() {
       cfg.customQuestions.splice(i, 1); renderQuestions(); markDirty();
     }));
 
-    // 出展者データベースに残す質問は、文言を変えると前回の内容を呼び出せなくなる
-    const keyLabel = DB_KEY_QUESTIONS.includes(q.label) ? q.label : '';
-    const keyNote  = document.createElement('div');
-    const updateKeyNote = () => {
-      if (!keyLabel) { keyNote.className = 'note hidden'; return; }
-      const changed = q.label !== keyLabel;
-      keyNote.className = 'note ' + (changed ? 'note-warn' : 'note-info');
-      keyNote.textContent = changed
-        ? `⚠️ 質問文が「${keyLabel}」から変わっています。このままだと、この質問の答えは出展者データベースに残らず、次回「前回の内容を呼び出す」でも入らなくなります。`
-        : `📌 前回の内容を呼び出すときに使う質問です。質問文（「${keyLabel}」）は変えないでください。`;
+    // 質問文を変えたら、保存したときに受付シートの見出しを書き換える（列は増やさない）
+    const renameNote = document.createElement('div');
+    const updateRenameNote = () => {
+      const before = savedNames.get(q);
+      const now = String(q.label || '').trim();
+      const changed = before && now && nameKey(before) !== nameKey(now);
+      renameNote.className = changed ? 'note note-info' : 'note hidden';
+      renameNote.textContent = changed
+        ? `📝 保存すると、受付シートの見出し「${before}」を「${now}」に書き換えます（列は増えません。それまでの答えもそのまま残ります）。`
+        : '';
     };
 
-    el.appendChild(fieldText('質問文', q.label, '出展メニュー名', v => {
-      q.label = v; q.id = v; updateKeyNote();
-    }, 'この文がそのまま集計シートの見出しになります'));
-    updateKeyNote();
-    el.appendChild(keyNote);
+    el.appendChild(fieldText('質問文', q.label, '出展メニュー', v => {
+      q.label = v; q.id = v; updateRenameNote();
+    }, 'この文がそのまま受付シートの見出しになります'));
+    updateRenameNote();
+    el.appendChild(renameNote);
+
+    el.appendChild(questionRoleField(q));
 
     el.appendChild(fieldArea('説明（任意）', q.description, '例：当日お持ちいただくものがあればお書きください',
       v => q.description = v, '質問文のすぐ下に小さく出ます。改行もそのまま出ます', 3));
@@ -2586,6 +2693,177 @@ function renderOptions() {
   });
 }
 
+/**
+ * 「前回の内容の呼び出しで使う」の選択欄。
+ * 出展メニュー・自己紹介として使う質問は、それぞれ1つだけにする（選ぶと、ほかの質問からは外れる）
+ */
+function questionRoleField(q) {
+  const f = document.createElement('div');
+  f.className = 'field';
+  const l = document.createElement('label');
+  l.textContent = '前回の内容の呼び出しで使う';
+  const sel = document.createElement('select');
+  QUESTION_ROLES.forEach(([v, t]) => {
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = v ? `「${t}」として使う` : '使わない（答えはそのまま残ります）';
+    o.selected = (q.role || '') === v;
+    sel.appendChild(o);
+  });
+  sel.addEventListener('change', () => {
+    q.role = sel.value;
+    if (q.role) cfg.customQuestions.forEach(o => { if (o !== q && o.role === q.role) o.role = ''; });
+    renderQuestions();
+    markDirty();
+  });
+  const h = document.createElement('span');
+  h.className = 'hint';
+  h.textContent = '出展者データベースの「出展メニュー名」「自己紹介」の列に入れる質問です。' +
+    'どの質問も、次回「前回の内容を呼び出す」と前回の答えが入ります（質問文を変えても大丈夫です）';
+  f.append(l, sel, h);
+  return f;
+}
+
+// ---- 受付シートの事務局用の列 ----
+
+/** 事務局用の列の設定を用意する（無ければ初期値。ステータスは必ず入れる） */
+let statusColumn = null;
+function prepareStaffColumns() {
+  if (!Array.isArray(cfg.staffColumns)) cfg.staffColumns = DEFAULT_STAFF_COLUMNS.map(c => ({ ...c }));
+  cfg.staffColumns = cfg.staffColumns.filter(c => c && typeof c === 'object');
+  statusColumn = cfg.staffColumns.find(c => nameKey(c.name) === nameKey(STATUS_COLUMN)) || null;
+  if (!statusColumn) {
+    statusColumn = { name: STATUS_COLUMN, enabled: true, position: 'left' };
+    cfg.staffColumns.unshift(statusColumn);
+  }
+  statusColumn.name = STATUS_COLUMN;
+  statusColumn.enabled = true;
+}
+
+function isStatusColumn(c) {
+  return c === statusColumn;
+}
+
+/** 質問の役割が決まっていなければ、質問文から推測して決める（バックエンドと同じ決め方） */
+function prepareQuestionRoles() {
+  const taken = new Set(cfg.customQuestions.map(q => q.role).filter(r => typeof r === 'string' && r));
+  cfg.customQuestions.forEach(q => {
+    if (typeof q.role === 'string') return;
+    const names = [q.label, q.id, ...(Array.isArray(q.aliases) ? q.aliases : [])].map(nameKey);
+    const guess = names.some(n => n.includes('メニュー')) ? 'menu'
+                : names.some(n => n.includes('自己紹介')) ? 'intro' : '';
+    q.role = guess && !taken.has(guess) ? guess : '';
+    if (q.role) taken.add(q.role);
+  });
+}
+
+/** いまの質問文・列の名前を「保存してある名前」として覚える */
+function rememberSavedNames() {
+  savedNames = new WeakMap();
+  cfg.customQuestions.forEach(q => savedNames.set(q, String(q.label || '').trim()));
+  (cfg.staffColumns || []).forEach(c => savedNames.set(c, String(c.name || '').trim()));
+}
+
+/**
+ * 名前を変えていたら、前の名前を aliases に残す。
+ * 受付シートでその名前の見出しを新しい名前に書き換えてもらうため（列を増やさない）。
+ */
+function keepPreviousName(item, name) {
+  const before = savedNames.get(item);
+  const list = [...(Array.isArray(item.aliases) ? item.aliases : []), ...(before ? [before] : [])]
+    .map(a => String(a || '').trim())
+    .filter(a => a && nameKey(a) !== nameKey(name));
+  const unique = list.filter((a, i) => list.findIndex(b => nameKey(b) === nameKey(a)) === i);
+  if (unique.length) item.aliases = unique; else delete item.aliases;
+}
+
+/** 見出し・名前を比べるときの形（全角・半角、空白、大文字・小文字の違いをそろえる） */
+function nameKey(value) {
+  return String(value ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function renderStaffColumns() {
+  const box = document.getElementById('staffColumnList');
+  if (!box || !cfg) return;
+  box.textContent = '';
+
+  cfg.staffColumns.forEach((c, i) => {
+    const locked = isStatusColumn(c);
+    const row = document.createElement('div');
+    row.className = 'staff-row' + (c.enabled === false && !locked ? ' off' : '');
+
+    const wrap = document.createElement('label');
+    wrap.className = 'toggle';
+    const on = document.createElement('input');
+    on.type = 'checkbox';
+    on.checked = locked || c.enabled !== false;
+    on.disabled = locked;
+    on.setAttribute('aria-label', `${c.name || '新しい列'}を受付シートに作る`);
+    on.addEventListener('change', () => {
+      c.enabled = on.checked;
+      row.classList.toggle('off', !on.checked);
+    });
+    wrap.append(on, document.createElement('span'));
+
+    const name = document.createElement('input');
+    name.type = 'text';
+    name.value = c.name || '';
+    name.placeholder = '列の名前（例：担当者）';
+    name.readOnly = locked;
+    name.setAttribute('aria-label', '列の名前');
+    name.addEventListener('input', () => {
+      c.name = name.value;
+      on.setAttribute('aria-label', `${c.name || '新しい列'}を受付シートに作る`);
+      updateRename();
+    });
+
+    const opts = document.createElement('div');
+    opts.className = 'staff-opts';
+    const pos = document.createElement('select');
+    pos.setAttribute('aria-label', '列の場所');
+    STAFF_POSITIONS.forEach(([v, t]) => {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = t;
+      o.selected = (c.position === 'left' ? 'left' : 'right') === v;
+      pos.appendChild(o);
+    });
+    pos.addEventListener('change', () => { c.position = pos.value; });
+    opts.appendChild(pos);
+
+    if (locked) {
+      const lock = document.createElement('span');
+      lock.className = 'staff-lock';
+      lock.textContent = '🔒 残り枠に使うので必ず作ります';
+      opts.appendChild(lock);
+    } else {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'btn btn-del';
+      del.textContent = '削除';
+      del.addEventListener('click', () => {
+        if (c.name && !confirm(`「${c.name}」を一覧から削除しますか？\n（受付シートにある列や、書き込んだ内容は消えません）`)) return;
+        cfg.staffColumns.splice(i, 1);
+        renderStaffColumns(); markDirty();
+      });
+      opts.appendChild(del);
+    }
+
+    const rename = document.createElement('div');
+    const updateRename = () => {
+      const before = savedNames.get(c);
+      const now = String(c.name || '').trim();
+      const changed = before && now && nameKey(before) !== nameKey(now);
+      rename.className = changed ? 'note note-info' : 'note hidden';
+      rename.style.gridColumn = '1 / -1';
+      rename.textContent = changed ? `📝 保存すると、受付シートの見出し「${before}」を「${now}」に書き換えます。` : '';
+    };
+    updateRename();
+
+    row.append(wrap, name, opts, rename);
+    box.appendChild(row);
+  });
+}
+
 // =====================================================================
 // 小さな部品
 // =====================================================================
@@ -2876,7 +3154,7 @@ function applyNewEvent() {
 
   const sheetName = receptionSheetName(plan.name);
   const items = [
-    `受付シート「${sheetName}」を新しく作ります（前回と同じフォルダ・同じ見出し）`,
+    `受付シート「${sheetName}」を新しく作ります（前回と同じフォルダ・見出しはいまの申込フォームから）`,
     `開催回を「${plan.edition}」に切り替えます`,
     `イベント名を「${plan.name}」にします`,
     plan.date ? `開催日時を「${plan.date}」にします` : '開催日時は前回のままにします（あとで直せます）',
@@ -3045,7 +3323,7 @@ function confirmSheetOnly() {
 
   const sheetName = receptionSheetName(cfg.event.name);
   confirmSteps(`${originalEdition}の受付シートを作ります`, [
-    `受付シート「${sheetName}」を新しく作ります（前回と同じフォルダ・同じ見出し）`,
+    `受付シート「${sheetName}」を新しく作ります（前回と同じフォルダ・見出しはいまの申込フォームから）`,
     `これを${originalEdition}の受付シートにして、設定を保存します`
   ], {
     title: '受付シートを作っています',

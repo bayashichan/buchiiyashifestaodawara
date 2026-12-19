@@ -8,7 +8,8 @@
  *   - 受付シートに足りない見出しが右端に追加される（並べ替えた列はそのまま）
  *   - 定員に達したらキャンセル待ちになる／キャンセルした行は数えない
  *   - データベースの列を並べ替えても、見出しの名前どおりに入る
- *   - 次の開催の受付シートは、前回の見出し＋足りない見出しで作られる
+ *   - 次の開催の受付シートは、前回を写さず、いまのフォームと事務局用の列から作られる
+ *   - 質問名を変えても列が増えず、前回の内容の呼び出しで答えが戻る
  *
  * 実行方法: node gas/tests/sheets.test.js
  */
@@ -172,7 +173,7 @@ function makeEnv(books, config) {
   const G = new Function(...names, src + `
     return { doPost, doGet, saveToDatabase, calculatePrice, createReceptionSpreadsheet_,
              handleClearCache, handleBoothStatus, migrateReceptionToDatabase, rebuildExhibitors,
-             syncReceptionUpdatesToDatabase,
+             syncReceptionUpdatesToDatabase, buildReceptionHeaders, handleGetExhibitors,
              DB_APPLICATION_HEADERS, DB_EXHIBITOR_HEADERS, DB_EVENT_HEADERS };
   `)(...names.map(n => env[n]));
 
@@ -205,8 +206,23 @@ function baseConfig() {
   cfg.databaseSpreadsheetId = 'DB';
   cfg.event.edition = cfg.event.editionId = '第2回';
   cfg.booths[0].seats = { enabled: true, total: 2, show: true, showWhenAtMost: 0 };
-  cfg.customQuestions.push({ id: '搬入の時間', label: '搬入の時間', type: 'text', required: false });
+  // 公開中の設定で質問を変えてもテストが変わらないよう、質問と並び順はここで決める
+  cfg.customQuestions = [
+    { id: '出展メニュー名', label: '出展メニュー名', type: 'textarea', required: true },
+    { id: '自己紹介',       label: '自己紹介',       type: 'textarea', required: true },
+    { id: '搬入の時間',     label: '搬入の時間',     type: 'text',     required: false }
+  ];
+  delete cfg.formOrder;
+  // テストの受付シート（realHeader）にある事務局用の列に合わせる
+  cfg.staffColumns = [
+    { name: '座席番号',     enabled: true, position: 'left'  },
+    { name: 'ステータス',   enabled: true, position: 'left'  },
+    { name: '入金確認',     enabled: true, position: 'right' },
+    { name: '入金日',       enabled: true, position: 'right' },
+    { name: 'スタッフメモ', enabled: true, position: 'right' }
+  ];
   cfg.features.waitlist = true;
+  cfg.features.liffId = '';
   return cfg;
 }
 
@@ -405,11 +421,16 @@ console.log('\n[6] 次の開催の受付シートを作る');
 
   const info = G.createReceptionSpreadsheet_(cfg, '第3回 申込');
   const made = books[info.id].getSheetByName('申込データ');
+  const h = made.header();
   check('シート名は「申込データ」', !!made, true);
-  check('前回の見出し（スタッフの列も含む）をそのまま引き継ぐ',
-    made.header().slice(0, realHeader.length + 1), realHeader.concat(['担当']));
-  check('足りない見出しを右端に足す', made.header().slice(realHeader.length + 1), ['ステータス', '搬入の時間']);
-  check('列数を返す', info.columns, realHeader.length + 3);
+  check('前回の見出しは写さず、いまのフォームから作る', h, G.buildReceptionHeaders(cfg));
+  check('前回だけにあった列（担当）は持ち越さない', h.includes('担当'), false);
+  check('左端は事務局用の列と申込日時', h.slice(0, 3), ['座席番号', 'ステータス', '申込日時']);
+  check('フォームの順に並ぶ', h.slice(3, 9), ['氏名', 'フリガナ', '電話番号', '郵便番号', '住所', 'メールアドレス']);
+  check('右端は合計金額と事務局用の列', h.slice(-4), ['合計金額', '入金確認', '入金日', 'スタッフメモ']);
+  check('LINE連携をしていなければLINEの列は作らない', h.includes('LINEユーザーID'), false);
+  check('同じ見出しは1つだけ', new Set(h).size, h.length);
+  check('列数を返す', info.columns, h.length);
   check('1行目を固定する', made.frozen, 1);
 }
 
@@ -477,6 +498,150 @@ console.log('\n[8] 取り込み・作り直し・同期も見出しの名前で�
   G.syncReceptionUpdatesToDatabase();
   check('繰り上げて入金した人は入金済', app.rowObj(3)['ステータス'], '入金済');
   check('キャンセルした人は入金確認があってもキャンセルのまま', app.rowObj(2)['ステータス'], 'キャンセル');
+}
+
+// ===============================================================
+console.log('\n[9] 事務局用の列の設定');
+{
+  const cfg = baseConfig();
+  cfg.staffColumns = [
+    { name: '座席番号',     enabled: true,  position: 'left'  },
+    { name: 'ステータス',   enabled: false, position: 'right' },
+    { name: '担当者',       enabled: true,  position: 'left'  },
+    { name: '入金確認',     enabled: false, position: 'right' },
+    { name: '入金日',       enabled: true,  position: 'right' },
+    { name: 'スタッフメモ', enabled: true,  position: 'right' }
+  ];
+  const { G } = makeEnv({}, cfg);
+  const h = G.buildReceptionHeaders(cfg);
+  check('左端の列（足した担当者も入る）', h.slice(0, 3), ['座席番号', '担当者', '申込日時']);
+  check('切った列は作らない', h.includes('入金確認'), false);
+  check('ステータスは切っても必ず作る（置き場所は設定どおり）', h.slice(-4), ['合計金額', 'ステータス', '入金日', 'スタッフメモ']);
+
+  const byDefault = Object.assign({}, cfg, { staffColumns: undefined });
+  const d = G.buildReceptionHeaders(byDefault);
+  check('設定が無いときの初期値（左端）', d.slice(0, 3), ['座席番号', 'ステータス', '申込日時']);
+  check('設定が無いときの初期値（右端）', d.slice(-5), ['合計金額', '出展金額', '懇親会費', '入金日', 'スタッフメモ']);
+  check('入金確認は初期値ではオフ', d.includes('入金確認'), false);
+
+  const noStatus = Object.assign({}, cfg, { staffColumns: [{ name: '座席番号', enabled: true, position: 'left' }] });
+  check('設定に無くてもステータスは左端に作る', G.buildReceptionHeaders(noStatus).slice(0, 3), ['ステータス', '座席番号', '申込日時']);
+
+  cfg.features.liffId = '1234-abcd';
+  const withLine = G.buildReceptionHeaders(cfg);
+  check('LINE連携をしているときだけLINEの列を作る', withLine.slice(-2), ['LINEユーザーID', 'LINE表示名']);
+
+  // 受付中のシートでは、切った列があっても消さない・足さない
+  const reception = new FakeSheet('申込データ', [realHeader]);
+  const books = { RECEPTION: new FakeBook('RECEPTION', [reception]), DB: new FakeBook('DB', []) };
+  const cfg2 = baseConfig();
+  cfg2.staffColumns = cfg.staffColumns;
+  const env = makeEnv(books, cfg2);
+  const res = env.G.handleClearCache({});
+  check('足すのは担当者・質問・ステータスだけ', res.addedColumns, ['担当者', '搬入の時間', 'ステータス']);
+  check('切った入金確認の列は残る', reception.header().includes('入金確認'), true);
+}
+
+// ===============================================================
+console.log('\n[10] 質問名を変えても列が増えず、答えが入る');
+{
+  const reception = new FakeSheet('申込データ', [realHeader.concat(['ステータス', '搬入の時間'])]);
+  const books = { RECEPTION: new FakeBook('RECEPTION', [reception]), DB: new FakeBook('DB', []) };
+  const cfg = baseConfig();
+  cfg.customQuestions[0] = { id: '出展メニュー', label: '出展メニュー', aliases: ['出展メニュー名'], type: 'textarea' };
+  cfg.email.confirmationBodyTemplate = '前の名前: {{出展メニュー名}} / いまの名前: {{出展メニュー}}';
+  const { G, mails } = makeEnv(books, cfg);
+
+  const res = G.handleClearCache({});
+  check('前の名前の見出しを書き換える', res.renamedColumns, [{ from: '出展メニュー名', to: '出展メニュー' }]);
+  check('列は増えない', res.addedColumns, []);
+  check('同じ位置のまま', reception.header()[9], '出展メニュー');
+
+  post(G, { customAnswers: JSON.stringify({ '出展メニュー': '手相 20分', '自己紹介': 'よろしく' }) });
+  check('受付シートの同じ列に答えが入る', reception.rowObj(2)['出展メニュー'], '手相 20分');
+  const db = books.DB.getSheetByName('applications').rowObj(2);
+  check('データベースの出展メニュー名に入る', db['出展メニュー名'], '手相 20分');
+  check('データベースの自己紹介に入る', db['自己紹介'], 'よろしく');
+  const answers = JSON.parse(db['自由な質問の回答']);
+  check('自由な質問の答えをまとめて残す', answers.map(a => [a.id, a.role, a.answer]),
+    [['出展メニュー', 'menu', '手相 20分'], ['自己紹介', 'intro', 'よろしく']]);
+  const mail = mails.find(m => m.to === `user${seq}@example.com`);
+  check('メールの差し込みは前の名前でも入る', mail.body.split('\n').pop(), '前の名前: 手相 20分 / いまの名前: 手相 20分');
+}
+
+// ===============================================================
+console.log('\n[11] 前回の申込内容の呼び出し');
+{
+  // 第2回のシート: 名前を変える前の「出展メニュー名」は空、答えは右端の「出展メニュー」にある
+  const h2 = realHeader.concat(['ステータス', '出展メニュー', 'Instagram']);
+  const row = h2.map(() => '');
+  const put = (name, v) => { row[h2.indexOf(name)] = v; };
+  put('申込日時', '2026/12/13 10:00:00'); put('氏名', '常連 花子'); put('メールアドレス', 'Hana@Example.com');
+  put('出展名', '花の部屋'); put('出展メニュー', 'タロット 20分'); put('自己紹介', '占いをしています');
+  put('Instagram', '@hana_room'); put('SNS', 'Instagram: https://instagram.com/hana_room');
+  put('入金日', '2026/12/20');
+  const second = new FakeSheet('申込データ', [h2, row]);
+
+  const cfg = baseConfig();
+  cfg.event.edition = cfg.event.editionId = '第3回';
+  cfg.customQuestions = [
+    { id: 'メニュー内容', label: 'メニュー内容', role: 'menu', type: 'textarea' },
+    { id: '自己紹介', label: '自己紹介', type: 'textarea' },
+    { id: 'Instagram', label: 'Instagram', type: 'instagram' }
+  ];
+  const { G: G0 } = makeEnv({}, cfg);
+  // データベースには第2回の申込が残っているが、答えは空（質問名を変えた後の申込）
+  const appHeaders = G0.DB_APPLICATION_HEADERS.filter(x => x !== '自由な質問の回答');
+  const dbRow = appHeaders.map(x => ({
+    '申込ID': '第2回-0001', '開催回ID': '第2回', '開催回': '第2回', '申込日時': '2026/12/13 10:00:00',
+    '氏名': '常連 花子', 'メールアドレス': 'hana@example.com', '出展名': '花の部屋'
+  })[x] ?? '');
+  const evHeaders = G0.DB_EVENT_HEADERS;
+  const evRow = evHeaders.map(x => ({ '開催回ID': '第2回', '受付スプレッドシートID': 'SECOND' })[x] ?? '');
+
+  const books = {
+    RECEPTION: new FakeBook('RECEPTION', [new FakeSheet('申込データ', [G0.buildReceptionHeaders(cfg)])]),
+    SECOND: new FakeBook('SECOND', [second]),
+    DB: new FakeBook('DB', [
+      new FakeSheet('applications', [appHeaders, dbRow]),
+      new FakeSheet('exhibitors', [G0.DB_EXHIBITOR_HEADERS]),
+      new FakeSheet('events', [evHeaders, evRow])
+    ])
+  };
+  const { G, mails } = makeEnv(books, cfg);
+
+  const sent = JSON.parse(G.doGet({ parameter: { action: 'send_auth_code', name: '常連花子', email: 'hana@example.com' } }).content);
+  check('過去の申込が見つかる', sent.success, true);
+  const code = (mails.pop().body.match(/認証コード: (\d{4})/) || [])[1];
+  const got = JSON.parse(G.doGet({ parameter: { action: 'verify_auth_code', name: '常連花子', email: 'hana@example.com', code } }).content);
+  check('認証できる', got.success, true);
+  const rec = got.list[0];
+  check('氏名', rec.name, '常連 花子');
+  check('メールアドレス', rec.email, 'hana@example.com');
+  check('出展名', rec.exhibitorName, '花の部屋');
+  check('出展メニューは第2回の受付シートから補う', rec.menu, 'タロット 20分');
+  check('自己紹介も補う', rec.intro, '占いをしています');
+  check('SNSも補う', rec.snsLinks, 'Instagram: https://instagram.com/hana_room');
+  check('自由な質問の答え（質問名が変わっていても役割で拾う）',
+    rec.answers.map(a => [a.id, a.answer]),
+    [['メニュー内容', 'タロット 20分'], ['自己紹介', '占いをしています'], ['Instagram', '@hana_room']]);
+
+  // 第2回の受付シートで同期すると、データベースの空欄が埋まる
+  const cfg2 = Object.assign({}, cfg, { spreadsheetId: 'SECOND', event: Object.assign({}, cfg.event, { edition: '第2回', editionId: '第2回' }) });
+  const env2 = makeEnv(books, cfg2);
+  const r = env2.G.syncReceptionUpdatesToDatabase();
+  check('答えを埋めた件数', r.filled, 1);
+  const app = books.DB.getSheetByName('applications').rowObj(2);
+  check('出展メニュー名が埋まる', app['出展メニュー名'], 'タロット 20分');
+  check('自由な質問の回答が埋まる', JSON.parse(app['自由な質問の回答']).length, 3);
+  check('入金日があれば入金済', app['ステータス'], '入金済');
+  const ex = books.DB.getSheetByName('exhibitors').rowObj(2);
+  check('出展者の最新出展メニュー名も埋まる', ex['最新出展メニュー名'], 'タロット 20分');
+  check('もう一度同期しても埋め直さない', env2.G.syncReceptionUpdatesToDatabase().filled, 0);
+
+  // 出展者一覧も、質問名に関係なくメニューを返す
+  const list = env2.G.handleGetExhibitors(cfg2);
+  check('出展者一覧のメニュー', list.exhibitors[0].menu, 'タロット 20分');
 }
 
 console.log(failures === 0 ? '\n✅ すべて成功' : `\n❌ ${failures}件失敗`);

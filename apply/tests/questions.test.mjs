@@ -225,5 +225,51 @@ console.log('\n[6] URL・Instagramのアカウント名');
   ok('送る答え：Instagram', answers['Instagram'] === '@hanako.salon', answers['Instagram']);
 }
 
+// ============================================================
+console.log('\n[7] 前回の内容の呼び出し（質問名が変わっていても入る）');
+{
+  const { window, doc } = await boot([
+    { id: 'メニュー内容', label: 'メニュー内容', aliases: ['出展メニュー'], type: 'textarea', required: true },
+    { id: 'ひとこと紹介', label: 'ひとこと紹介', role: 'intro', type: 'textarea', required: true },
+    { id: 'Facebook',  label: 'Facebook',  type: 'url',       required: false },
+    { id: 'Instagram', label: 'Instagram', type: 'instagram', required: false },
+    { id: '搬入の時間', label: '搬入の時間', type: 'text', required: false }
+  ]);
+  ['#nameInput', '#emailInput', '#emailConfirmInput', '[name="exhibitorName"]'].forEach(sel => { doc.querySelector(sel).value = ''; });
+
+  window.fillFormWithData({
+    name: '常連 花子', email: 'hana@example.com', exhibitorName: '花の部屋',
+    menu: '', intro: '',
+    answers: [
+      { id: '出展メニュー', label: '出展メニュー', role: 'menu', answer: 'タロット 20分' },
+      { id: '自己紹介', label: '自己紹介', role: 'intro', answer: '占いをしています' },
+      { id: '別の質問', label: '別の質問', role: '', answer: '入らない' }
+    ],
+    snsLinks: 'Instagram: https://www.instagram.com/Hana_Room/\nFacebook: https://www.facebook.com/hana.room\nHP: https://hana.example.com'
+  });
+  const val = sel => doc.querySelector(sel)?.value;
+  ok('氏名', val('#nameInput') === '常連 花子', val('#nameInput'));
+  ok('メールアドレス', val('#emailInput') === 'hana@example.com' && val('#emailConfirmInput') === 'hana@example.com');
+  ok('出展名', val('[name="exhibitorName"]') === '花の部屋');
+  ok('出展メニュー（前の質問名で探す）', doc.getElementById('メニュー内容').value === 'タロット 20分', doc.getElementById('メニュー内容').value);
+  ok('自己紹介（役割で探す）', doc.getElementById('ひとこと紹介').value === '占いをしています', doc.getElementById('ひとこと紹介').value);
+  ok('Instagram はSNSのURLからアカウント名にして入れる', doc.getElementById('Instagram').value === '@hana_room', doc.getElementById('Instagram').value);
+  ok('Facebook はSNSのURLを入れる', doc.getElementById('Facebook').value === 'https://www.facebook.com/hana.room');
+  ok('前回に無い質問は空のまま', doc.getElementById('搬入の時間').value === '');
+  const links = [...doc.querySelectorAll('#snsLinksContainer input')].map(el => el.value);
+  ok('SNSのURLもすべて入る', links.join(' ') === 'https://www.instagram.com/Hana_Room/ https://www.facebook.com/hana.room https://hana.example.com', links.join(' '));
+}
+
+{
+  // 前の版のバックエンド（answers が無い）でも、出展メニュー・自己紹介は入る
+  const { window, doc } = await boot([
+    { id: '出展メニュー', label: '出展メニュー', type: 'textarea', required: true },
+    { id: '自己紹介', label: '自己紹介', type: 'textarea', required: true }
+  ]);
+  window.fillFormWithData({ menu: '整体 30分', intro: 'よろしくお願いします' });
+  ok('前の版：出展メニュー', doc.getElementById('出展メニュー').value === '整体 30分', doc.getElementById('出展メニュー').value);
+  ok('前の版：自己紹介', doc.getElementById('自己紹介').value === 'よろしくお願いします');
+}
+
 console.log(ng === 0 ? '\n✅ すべて成功' : `\n❌ ${ng}件失敗`);
 process.exit(ng === 0 ? 0 : 1);

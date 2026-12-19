@@ -2152,12 +2152,9 @@ function fillFormWithData(data) {
   setVal('[name="exhibitorName"]', data.exhibitorName);
   setVal('[name="equipment"]',     data.equipment);
 
-  // カスタム質問（出展メニュー名・自己紹介など）を label で対応付けて復元
-  const answerByLabel = {
-    '出展メニュー名': data.menu,
-    '自己紹介':       data.intro
-  };
-  (CONFIG?.customQuestions || []).forEach(q => setCustomAnswer(q, answerByLabel[q.label]));
+  // 自由な質問（出展メニュー・自己紹介・Instagram など）は、質問名が変わっていても前回の答えを探して入れる
+  const snsUrls = parseSnsLinks(data.snsLinks || data.sns);
+  (CONFIG?.customQuestions || []).forEach(q => setCustomAnswer(q, previousAnswerFor(q, data, snsUrls)));
 
   // 写真掲載可否
   if (data.photoPermission) {
@@ -2197,6 +2194,53 @@ function fillFormWithData(data) {
 
   document.querySelectorAll('textarea, input[type="text"]').forEach(el =>
     el.dispatchEvent(new Event('input')));
+}
+
+/** 見出し・質問名を比べるときの形（全角・半角、空白、大文字・小文字の違いをそろえる） */
+function nameKey(value) {
+  return String(value ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * 質問の役割（'menu' 出展メニュー / 'intro' 自己紹介 / '' なし）。
+ * 管理画面で決めた役割があればそれを使い、無ければ質問名から推測します（バックエンドと同じ決め方）。
+ */
+function questionRole(q) {
+  if (typeof q?.role === 'string') return ['menu', 'intro'].includes(q.role) ? q.role : '';
+  const names = [q?.label, q?.id, ...(Array.isArray(q?.aliases) ? q.aliases : [])].map(nameKey);
+  if (names.some(n => n.includes('メニュー'))) return 'menu';
+  if (names.some(n => n.includes('自己紹介'))) return 'intro';
+  return '';
+}
+
+/**
+ * 前回の申込から、いまの質問への答えを探します。見る順番は次のとおりです。
+ *   1. 同じ質問（id）
+ *   2. 同じ質問名、または質問名を変える前の名前
+ *   3. 同じ役割（出展メニュー・自己紹介）の答え
+ *   4. Instagram・Facebook などの質問は、前回のSNSのURLから拾う
+ */
+function previousAnswerFor(q, data, snsUrls = []) {
+  const answers = Array.isArray(data?.answers) ? data.answers.filter(a => a && a.answer) : [];
+  const names = [q.label, q.id, ...(Array.isArray(q.aliases) ? q.aliases : [])].map(nameKey).filter(Boolean);
+
+  const hit = answers.find(a => a.id && a.id === q.id)
+    || answers.find(a => names.includes(nameKey(a.label)) || names.includes(nameKey(a.id)));
+  if (hit) return hit.answer;
+
+  const role = questionRole(q);
+  if (role) {
+    const byRole = answers.find(a => a.role === role);
+    if (byRole) return byRole.answer;
+    const legacy = role === 'menu' ? data?.menu : data?.intro;
+    if (legacy) return legacy;
+  }
+
+  const sns = SNS_PATTERNS.find(p => names.includes(nameKey(p.name)) || (q.type === 'instagram' && p.name === 'Instagram'));
+  const url = sns && snsUrls.find(u => sns.pattern.test(u));
+  if (url) return ANSWER_FORMATS[q.type] ? ANSWER_FORMATS[q.type].normalize(url) : url;
+
+  return '';
 }
 
 /**

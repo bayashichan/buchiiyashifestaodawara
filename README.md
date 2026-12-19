@@ -42,19 +42,19 @@ GAS を触らずに設定を変更できます。
 
 ```bash
 node gas/tests/mapping.test.js            # 受付シートの列マッピングと重複判定
-node gas/tests/sheets.test.js             # 申込→受付シート→DB→メールの流れ（残り枠・キャンセル待ち・見出し）
+node gas/tests/sheets.test.js             # 申込→受付シート→DB→メールの流れ（残り枠・キャンセル待ち・見出し・事務局用の列・前回の内容の呼び出し）
 
 npm i --no-save jsdom                     # 下のテストに必要（初回のみ）
 node apply/tests/sns.test.mjs             # SNSリンク欄が送信時に拾われるか
 node apply/tests/booth.test.mjs           # ブース選択・料金・持ち込み物品の表示
 node apply/tests/photo.test.mjs           # 写真が送れない場合でも申込できるか
 node apply/tests/order.test.mjs           # 質問の並び順（formOrder）どおりに表示されるか
-node apply/tests/questions.test.mjs       # 自由な質問の説明・答え方（選択肢など）
+node apply/tests/questions.test.mjs       # 自由な質問の説明・答え方（選択肢など）・前回の答えの呼び出し
 node apply/tests/confirm.test.mjs         # 確認画面（送信前の一覧・戻って修正・二重送信の防止）
-node admin/tests/config-editor.test.mjs   # 管理画面の読み込み・保存・合い言葉・並べ替え・質問の説明と答え方
+node admin/tests/config-editor.test.mjs   # 管理画面の読み込み・保存・合い言葉・並べ替え・質問の説明と答え方・事務局用の列
 ```
 
-- 最新版（v2.1）への更新手順 → [`docs/MIGRATION.md`](docs/MIGRATION.md) の「最新版（v2.1）への更新手順」
+- 最新版（v2.2）への更新手順 → [`docs/MIGRATION.md`](docs/MIGRATION.md) の「最新版（v2.2）への更新手順」
 - 新しい開催回を始める手順 → [`docs/MIGRATION.md`](docs/MIGRATION.md)
 - 残り枠とキャンセル待ちの運用 → [`docs/MIGRATION.md`](docs/MIGRATION.md) の「7. 残り枠とキャンセル待ち」
 - データベースの列定義 → [`docs/DATABASE.md`](docs/DATABASE.md)
